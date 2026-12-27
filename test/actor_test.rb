@@ -119,6 +119,21 @@ class ActorTest < Minitest::Test
     assert actor.join(1)
   end
 
+  def test_interrupcao_imediatamente_apos_start_nao_vaza_excecao_e_chama_on_exit
+    exited = Thread::Queue.new
+
+    30.times do
+      actor = TestEchoActor.new(name: "race", on_exit: ->(a, reason) { exited << [a, reason] }).start
+      actor.interrupt!(SupervisedAgents::Actor::Stopped.new(:shutdown))
+
+      assert actor.join(1), "ator deveria terminar após interrupção"
+      refute actor.alive?
+      actor_ref, reason = Timeout.timeout(1) { exited.pop }
+      assert_equal actor, actor_ref
+      assert_equal :shutdown, reason
+    end
+  end
+
   def test_ator_morto_recusa_call_e_cast
     actor = start_actor(name: "dead")
     actor.cast(:stop)

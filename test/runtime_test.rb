@@ -185,6 +185,14 @@ class RuntimeTest < Minitest::Test
     assert_empty runtime2.resume
   end
 
+  def test_shutdown_imediatamente_apos_start_nao_propaga_excecao
+    12.times do |i|
+      runtime = new_runtime
+      runtime.start_run("Shutdown imediato #{i}")
+      runtime.shutdown
+    end
+  end
+
   def test_configuracao_padrao_do_runtime_e_mesclada_sem_mutar_a_base
     base = { "provider" => "mock", "scenario" => "fast", "max_restarts" => 1 }
     runtime = SupervisedAgents::Runtime.new(db_path: @db_path, config: base)

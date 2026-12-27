@@ -307,16 +307,16 @@ A suíte cobre unidade, integração e processo SO real:
 
 | Arquivo | O que prova |
 | --- | --- |
-| `test/actor_test.rb` | mailbox serializada, `call`/`cast`, crash propaga `RemoteError` e dispara `on_exit`, `interrupt!` libera ator bloqueado |
+| `test/actor_test.rb` | mailbox serializada, `call`/`cast`, crash propaga `RemoteError` e dispara `on_exit`, `interrupt!` libera ator bloqueado e é seguro imediatamente após o `start` (inclusive antes da thread entrar no loop) |
 | `test/store_test.rb` | WAL, persistência entre conexões, checkpoints atômicos, idempotência de subagente por nome, orçamento de reinícios, `interrupt_active_runs!`, `reopen_run!`, `fail_run_system!` |
 | `test/llm_test.rb` | validação de nomes e schemas, encoding/decoding OpenAI-compatible, POST HTTP real contra stub local, erro HTTP → `LLM::Error`, respostas do mock |
 | `test/openai_end_to_end_test.rb` | runtime completo usando `--provider openai` contra um endpoint OpenAI-compatible local: 6 chamadas HTTP, tools corretas, `tool_call_id`s correlacionados, subagentes concluindo |
-| `test/runtime_test.rb` | demo com crash do `pesquisador` (nota não refeita), cenário sem falhas, `always_fail` com fallback, timeout/validações, `resume` após abandono, merge de configuração |
+| `test/runtime_test.rb` | demo com crash do `pesquisador` (nota não refeita), cenário sem falhas, `always_fail` com fallback, timeout/validações, `resume` após abandono, shutdown imediato após `start`, merge de configuração |
 | `test/supervision_test.rb` | `SIGUSR1`/`SIGUSR2` em processo, crash do `RunSupervisor` com restart de topo, orçamento de topo esgotado, orçamento do root com `max_restarts=0`, shutdown bloqueando restart agendado |
 | `test/cli_test.rb` | `demo`, `run --json`, `status`, `inspect`, `resume` sem pendências, exit code 1 em run falho, erros de opções/DB, ajuda/versão |
 | `test/integration/os_signals_test.rb` | **processo SO real** com `SIGUSR1`, `SIGUSR2`, `SIGTERM` + `resume` e `SIGKILL` + `resume`, verificando gerações, eventos e que a nota do passo 1 foi executada exatamente uma vez |
 
-Resultado observado na última execução local (Ruby 4.0.10, macOS): **46 testes, 675 asserções, 0 falhas** em ~16,4 s. As provas com sinais reais, os números atualizados e os comandos de reprodução estão em [`docs/PROOFS.md`](docs/PROOFS.md).
+Resultado observado na última execução local (Ruby 4.0.10, macOS): **48 testes, 795 asserções, 0 falhas** em ~16,5 s. As provas com sinais reais, os números atualizados e os comandos de reprodução estão em [`docs/PROOFS.md`](docs/PROOFS.md).
 
 ---
 

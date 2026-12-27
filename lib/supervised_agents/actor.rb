@@ -22,7 +22,9 @@ module SupervisedAgents
     end
 
     # Exceção interna para encerramento solicitado pelo próprio ator.
-    class Stop < Exception
+    # Herda de Exception (não StandardError) para não ser capturada por
+    # `rescue StandardError` acidental em callbacks.
+    class Stop < Exception # rubocop:disable Lint/InheritException
       attr_reader :reason
 
       def initialize(reason = :normal)
@@ -32,7 +34,7 @@ module SupervisedAgents
     end
 
     # Exceção lançada de fora (ex.: SIGTERM/SIGUSR2, shutdown do runtime).
-    class Stopped < Exception
+    class Stopped < Exception # rubocop:disable Lint/InheritException
       attr_reader :reason
 
       def initialize(reason = :shutdown)
@@ -51,12 +53,19 @@ module SupervisedAgents
       @thread = nil
       @exit_reason = nil
       @current_reply = nil
+      @lifecycle_mutex = Mutex.new
+      @started = false
+      @finishing = false
+      @pending_interrupt = nil
+      @terminated = false
     end
 
     def start
       raise Error, "ator #{@name} já foi iniciado" if @thread
 
-      @thread = Thread.new { run_actor }
+      @thread = Thread.new { thread_main }
+      # Thread#raise pode atingir a thread antes de run_actor configurar isso.
+      @thread.report_on_exception = false
       self
     end
 
@@ -87,17 +96,35 @@ module SupervisedAgents
 
     # Interrompe o ator lançando uma exceção dentro da thread dele.
     # Funciona mesmo se o ator estiver bloqueado em sleep/IO.
+    #
+    # Cuidados de ciclo de vida:
+    # - se o ator ainda não entrou no loop, a exceção fica pendente e é
+    #   lançada dentro de run_actor (nunca "antes" do rescue/ensure);
+    # - se o ator já está finalizando, a interrupção é ignorada;
+    # - o wrapper externo (thread_main) captura uma exceção que eventualmente
+    #   caia durante o ensure e conclui a finalização de forma idempotente.
     def interrupt!(exception)
-      return false unless alive?
+      @lifecycle_mutex.synchronize do
+        return false if @finishing || !@thread&.alive?
 
-      @thread.raise(exception)
-      true
+        unless @started
+          @pending_interrupt ||= exception
+          return true
+        end
+
+        @thread.raise(exception)
+        true
+      end
     rescue ThreadError
       false
     end
 
+    # Thread#join re-lança exceções da thread; aqui a exceção já foi capturada
+    # em exit_reason/on_exit, então queremos apenas aguardar o término.
     def join(timeout = nil)
       @thread&.join(timeout)
+    rescue Exception # rubocop:disable Lint/RescueException
+      @thread
     end
 
     protected
@@ -108,12 +135,29 @@ module SupervisedAgents
 
     private
 
+    # Última barreira: se uma interrupção assíncrona cair dentro do ensure de
+    # run_actor (ou antes da primeira linha dele), capturamos aqui e
+    # terminamos o que faltar sem deixar a exceção escapar da thread.
+    def thread_main
+      run_actor
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      @exit_reason ||= e
+      complete_finalization(e)
+    end
+
     def run_actor
       Thread.current.name = "actor:#{@name}"[0, 15]
       Thread.current.report_on_exception = false
       reason = nil
 
       begin
+        pending = @lifecycle_mutex.synchronize do
+          @started = true
+          @pending_interrupt
+        end
+        @pending_interrupt = nil
+        raise pending if pending
+
         init_actor(@args)
         actor_loop
       rescue Stop, Stopped => e
@@ -121,6 +165,7 @@ module SupervisedAgents
       rescue Exception => e # rubocop:disable Lint/RescueException
         reason = e
       ensure
+        @lifecycle_mutex.synchronize { @finishing = true }
         finalize_actor(reason)
       end
     end
@@ -158,17 +203,37 @@ module SupervisedAgents
       end
       drain_pending_calls(reason)
 
-      begin
-        terminate_actor(reason)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        @exit_reason = e
-      end
+      terminate_safely(reason)
+      notify_on_exit
+    end
 
-      begin
-        @on_exit&.call(self, @exit_reason)
-      rescue StandardError
-        nil
-      end
+    # Usado pelo thread_main quando uma interrupção assíncrona escapa de
+    # finalize_actor. Não há novas interrupções aqui (@finishing=true).
+    # on_exit pode ser chamado de novo se a interrupção caiu no meio do
+    # callback; os callbacks dos supervisores são idempotentes (o segundo
+    # child_exit para o mesmo ator já removido é ignorado).
+    def complete_finalization(reason)
+      @exit_reason ||= reason
+      drain_pending_calls(@exit_reason)
+      terminate_safely(@exit_reason) unless @terminated
+      notify_on_exit
+    rescue Exception # rubocop:disable Lint/RescueException
+      nil
+    end
+
+    def terminate_safely(reason)
+      terminate_actor(reason)
+      @terminated = true
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      # Preserva a causa original do crash (se havia); :normal pode ser
+      # substituído por uma falha real na finalização.
+      @exit_reason = e unless @exit_reason.is_a?(Exception)
+    end
+
+    def notify_on_exit
+      @on_exit&.call(self, @exit_reason)
+    rescue StandardError
+      nil
     end
 
     def drain_pending_calls(reason)
