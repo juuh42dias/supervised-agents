@@ -67,7 +67,10 @@ module SupervisedAgents
         o.on("--provider NOME", "Provedor: mock | openai (default: mock)") { |v| config["provider"] = v }
         o.on("--model NOME", "Modelo (provedor openai; default: gpt-4o-mini)") { |v| config["model"] = v }
         o.on("--base-url URL", "Base URL OpenAI-compatible (default: $OPENAI_BASE_URL ou api.openai.com/v1)") { |v| config["base_url"] = v }
-        o.on("--scenario NOME", "Cenário do provedor mock: demo | fault | fast | slow | always_fail") { |v| config["scenario"] = v }
+        o.on("--scenario NOME", "Cenário do provedor mock: demo | fault | fast | slow | always_fail | capability") { |v| config["scenario"] = v }
+        o.on("--capability NOME", "Ativa uma capacidade registrada (pode repetir; ex.: web_search)") do |v|
+          (config["capabilities"] ||= []) << v
+        end
         o.on("--latency-ms N", Integer, "Latência simulada por chamada de LLM no mock") { |v| config["latency_ms"] = v }
         o.on("--max-restarts N", Integer, "Orçamento de reinícios por subagente/supervisor (default: 3)") { |v| config["max_restarts"] = v }
         o.on("--max-steps N", Integer, "Limite de passos de LLM por agente (default: 12)") { |v| config["max_steps"] = v }
@@ -372,7 +375,8 @@ module SupervisedAgents
       @out.puts "  objetivo: #{run[:goal]}"
       @out.puts "  criado: #{run[:created_at]}  atualizado: #{run[:updated_at]}"
       @out.puts "  provedor: #{run[:config]["provider"]}  cenário: #{run[:config]["scenario"]}" \
-                "  max_restarts: #{run[:config]["max_restarts"]}"
+                "  max_restarts: #{run[:config]["max_restarts"]}" \
+                "  capacidades: #{(run[:config]["capabilities"] || []).empty? ? "(nenhuma)" : run[:config]["capabilities"].join(", ")}"
       @out.puts "  resultado: #{run[:result]}" if run[:result]
       @out.puts "  erro: #{run[:error]}" if run[:error]
       @out.puts "Agentes:"

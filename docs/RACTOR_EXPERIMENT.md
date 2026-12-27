@@ -48,6 +48,7 @@ Ractor principal (RactorRuntime)
 - O pai envia mensagens para a mailbox do filho; o filho manda `{type: :child_exit, actor_id:, reason:}` para a mailbox do pai ao terminar.
 - Dentro de cada Ractor, uma **thread leitora** drena a `Ractor::Port` para uma `Thread::Queue` local (threads dentro do mesmo Ractor compartilham memória). Isso permite que mensagens de interrupção sejam recebidas enquanto o thread principal do Ractor está bloqueado em uma chamada de LLM.
 - O engine reutiliza `Store`, `LLM` (`Mock`/`OpenAI`), `Prompts` e `Tools` do runtime principal. O estado do ator e o contexto continuam no SQLite; nenhum objeto mutável de contexto cruza a fronteira entre Ractors.
+- **Capacidades (`Tools::Capability`) ainda não são suportadas no experimento Ractor**: o registro global usa `Mutex`/Procs e os engines só executam as ferramentas de controle. `RactorExperiment::Runtime` rejeita `config["capabilities"]` não vazio com `ArgumentError`.
 - Em vez de `Actor::Stop`/`Thread#raise`, os engines retornam um **hash de motivo serializável** (`{kind: :normal | :exception | :signal, ...}`) que o wrapper envia ao pai. O coordenador faz o papel de `RunSupervisor`/supervisão de topo e reinicia o Ractor supervisor com backoff quando ele morre.
 
 Arquivos:
@@ -135,7 +136,7 @@ Cobertura:
 - `SIGTERM`: run vira `interrupted`, Ractors encerram, novo `RactorExperiment::Runtime` faz `resume`, gerações 2, notas não refeitas;
 - `always_fail` com `max_restarts=1`: orçamento esgota, subagentes `failed` geração 2, supervisor conclui com fallback.
 
-A suíte completa do repositório (threads + integração com SO + Ractor + OpenAI stub) passou com **54 testes, 888 asserções, 0 falhas**.
+A suíte completa do repositório (threads + integração com SO + Ractor + OpenAI stub + capacidades) passou com **61 testes, 1021 asserções, 0 falhas**.
 
 ## Veredito
 

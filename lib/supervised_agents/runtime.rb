@@ -33,7 +33,8 @@ module SupervisedAgents
       "max_steps" => 12,
       "base_backoff_ms" => 100,
       "max_backoff_ms" => 2_000,
-      "llm_timeout_ms" => 120_000
+      "llm_timeout_ms" => 120_000,
+      "capabilities" => [].freeze
     }.freeze
 
     attr_reader :db_path
@@ -64,7 +65,7 @@ module SupervisedAgents
       run = @store.create_run!(
         goal: goal.to_s,
         config: effective,
-        system_prompt: Prompts.supervisor_system,
+        system_prompt: Prompts.supervisor_system(capabilities: effective["capabilities"]),
         user_prompt: Prompts.supervisor_user(goal.to_s)
       )
       run_id = run[:id]
@@ -331,6 +332,7 @@ module SupervisedAgents
       merged["model"] = (merged["model"] || "gpt-4o-mini").to_s
       merged["base_url"] = merged["base_url"]&.to_s
       merged["session_id"] = merged["session_id"].to_s if merged["session_id"]
+      merged["capabilities"] = normalize_capabilities(merged["capabilities"])
 
       unless LLM::PROVIDERS.include?(merged["provider"])
         raise ArgumentError, "provedor inválido: #{merged["provider"].inspect} (use: #{LLM::PROVIDERS.join(", ")})"
@@ -343,6 +345,24 @@ module SupervisedAgents
       raise ArgumentError, "llm_timeout_ms deve ser >= 100" if merged["llm_timeout_ms"] < 100
 
       merged
+    end
+
+    def normalize_capabilities(raw)
+      list = case raw
+             when nil then []
+             when String then raw.split(",")
+             when Array then raw
+             else raise ArgumentError, "capabilities deve ser uma lista de nomes: #{raw.inspect}"
+             end
+      names = list.map { |name| name.to_s.strip }.reject(&:empty?).uniq
+      unknown = names.reject { |name| Tools.capability(name) }
+      unless unknown.empty?
+        available = Tools.capabilities
+        raise ArgumentError,
+              "capacidade(s) desconhecida(s): #{unknown.join(", ")} " \
+              "(disponíveis: #{available.empty? ? "nenhuma" : available.join(", ")})"
+      end
+      names
     end
 
     def validate_provider!(config)

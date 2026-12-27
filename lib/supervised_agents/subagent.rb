@@ -83,10 +83,33 @@ module SupervisedAgents
         when "finish"
           execute_finish(item)
         else
-          resolve_tool(item, { "ok" => false, "error" => "ferramenta desconhecida ou não permitida: #{item["name"]}" },
-                       event_type: "tool_rejected")
+          execute_capability(item)
         end
       end
+    end
+
+    def execute_capability(item)
+      arguments = item["arguments"].is_a?(Hash) ? item["arguments"] : {}
+      outcome = Tools.invoke_capability(
+        item["name"], arguments,
+        role: "subagent",
+        enabled: @config["capabilities"] || [],
+        context: {
+          run_id: @run_id, agent_id: @agent_id, agent_name: @agent_name, role: "subagent",
+          generation: @generation, step: @step, config: @config, store: @store
+        }
+      )
+      if outcome.nil?
+        return resolve_tool(item, { "ok" => false, "error" => "ferramenta desconhecida ou não permitida: #{item["name"]}" },
+                            event_type: "tool_rejected")
+      end
+
+      result = outcome[:result]
+      resolve_tool(item, result, event_type: "capability_executed", extra: {
+        "capability" => outcome[:capability].name,
+        "ok" => result["ok"] == true,
+        "duration_ms" => outcome[:duration_ms]
+      })
     end
 
     def execute_note(item)

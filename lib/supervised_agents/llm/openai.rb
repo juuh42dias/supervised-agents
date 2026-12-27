@@ -28,7 +28,7 @@ module SupervisedAgents
         body = {
           "model" => model,
           "messages" => encode_messages(messages),
-          "tools" => Tools.openai_tools(opts["role"] || "subagent"),
+          "tools" => Tools.openai_tools(opts["role"] || "subagent", capabilities: opts["capabilities"]),
           "tool_choice" => "auto"
         }
 

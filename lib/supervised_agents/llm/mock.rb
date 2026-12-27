@@ -33,6 +33,12 @@ module SupervisedAgents
           raise LLM::Error, "falha simulada permanente do provedor para '#{agent}' (geração #{generation}, passo #{step + 1})"
         end
 
+        if scenario == "capability"
+          return capability_supervisor_response(messages, step, opts) if role == "supervisor"
+
+          return capability_subagent_response(messages, step, opts)
+        end
+
         if role == "supervisor"
           supervisor_response(messages, step, opts)
         else
@@ -64,6 +70,34 @@ module SupervisedAgents
         else
           result = finish_text(agent, generation, extract_note(messages))
           response([tool_call("call_#{agent}_#{step + 1}_finish", "finish", { "result" => result })])
+        end
+      end
+
+      def capability_supervisor_response(messages, step, opts)
+        if step.zero?
+          capability = Array(opts["capabilities"]).first.to_s
+          response([delegate_call("call_supervisor_1_pesquisador", "pesquisador",
+                                  "Use a capacidade '#{capability}' para pesquisar o tema e resuma os resultados.")])
+        else
+          response([tool_call("call_supervisor_#{step + 1}_finish", "finish", { "answer" => build_supervisor_answer(messages) })])
+        end
+      end
+
+      def capability_subagent_response(messages, step, opts)
+        capability = Array(opts["capabilities"]).first.to_s
+        if capability.empty?
+          raise LLM::Error, "cenário 'capability' exige ao menos uma capability habilitada em config['capabilities']"
+        end
+
+        if step.zero?
+          response([tool_call("call_capability_#{step + 1}", capability,
+                              { "query" => "cafeterias para trabalhar com notebook" })])
+        else
+          tool_message = messages.reverse.find { |message| message["role"] == "tool" && message["name"] == capability } ||
+                         messages.reverse.find { |message| message["role"] == "tool" }
+          content = tool_message ? tool_message["content"].to_s : "(sem resultado de ferramenta)"
+          response([tool_call("call_capability_#{step + 1}_finish", "finish",
+                              { "result" => "Resultado da capacidade #{capability}: #{content}" })])
         end
       end
 

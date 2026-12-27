@@ -24,7 +24,7 @@ Este documento descreve o modelo de atores, o protocolo de durabilidade, a máqu
 | `Store` | `lib/supervised_agents/store.rb` | Persistência SQLite: schema, transações, checkpoints atômicos, eventos, consultas |
 | `Signals` / `Dispatcher` | `lib/supervised_agents/signals.rb` | Self-pipe de sinais Unix + `Signals::Interrupted` |
 | `LLM` / `Mock` / `OpenAI` | `lib/supervised_agents/llm*.rb` | Contrato de provedor, mock determinístico, cliente OpenAI-compatible com function calling |
-| `Tools` / `Prompts` | `lib/supervised_agents/tools.rb`, `prompts.rb` | Schemas das ferramentas, normalização de nomes, prompts padrão |
+| `Tools` / `Prompts` | `lib/supervised_agents/tools.rb`, `tools/web_search.rb`, `prompts.rb` | Ferramentas de controle, registro de capacidades (`Tools::Capability`/`Registry`), capacidade embutida `web_search`, normalização de nomes e prompts |
 | `CLI` | `lib/supervised_agents/cli.rb` | `demo`, `run`, `resume`, `status`, `inspect`, `version`, `help` |
 | `bin/supervised-agents` | `bin/supervised-agents` | Executável de entrada |
 
@@ -256,7 +256,7 @@ delay_ms = min(base_backoff_ms * 2^(tentativa - 1), max_backoff_ms)
 - **Supervisão de topo (`RunSupervisor`):** tentativas ficam em `Runtime@top_restarts[run_id]` (memória do processo). Ao esgotar, `fail_run_system!` marca o run e os agentes ativos como `failed`.
 - **`resume`:** reinicia o contador de topo (novo processo) e não altera `restart_count` dos agentes; apenas gerações e status voltam a `running`.
 
-Configurações relevantes (`runs.config` JSON): `max_restarts` (default 3), `max_steps` (default 12), `base_backoff_ms` (100), `max_backoff_ms` (2000), `llm_timeout_ms` (120000), `latency_ms` (0, mock), `scenario` (`demo`), `provider` (`mock`), `model`, `base_url`, `session_id` (`ses_<24 hex>`, gerado no `start_run`). `api_key` é removida da configuração antes de persistir.
+Configurações relevantes (`runs.config` JSON): `max_restarts` (default 3), `max_steps` (default 12), `base_backoff_ms` (100), `max_backoff_ms` (2000), `llm_timeout_ms` (120000), `latency_ms` (0, mock), `scenario` (`demo`), `provider` (`mock`), `model`, `base_url`, `session_id` (`ses_<24 hex>`, gerado no `start_run`), `capabilities` (lista de nomes de capacidades habilitadas; default `[]`). `api_key` é removida da configuração antes de persistir.
 
 ## 6. Máquinas de estado
 
@@ -402,7 +402,8 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 | `llm_requested` | agente | Antes de `LLM.complete` (payload: `role`, `name`, `step`, `generation`) |
 | `llm_responded` | agente | Checkpoint da resposta (payload: `step`, `generation`, `tool_calls`) |
 | `tool_executed` | agente | Ferramenta `note` executada e commitada |
-| `tool_rejected` | agente | Ferramenta desconhecida ou argumentos inválidos |
+| `capability_executed` | agente | Capacidade registrada executada (payload: `capability`, `ok`, `duration_ms`, `generation`, `step`, `tool`) |
+| `tool_rejected` | agente | Ferramenta desconhecida, desabilitada, não permitida ao papel ou com argumentos inválidos |
 | `delegate_resolved` | root | Resultado de `delegate` (do banco ou de subagente concluído) virou mensagem `tool` |
 | `subagent_completed` | subagente | `complete_agent!` (payload: `generation`, `step`, `result`) |
 | `subagent_failed` | subagente | `fail_agent!` ou orçamento esgotado em `schedule_agent_restart!` |
@@ -437,12 +438,20 @@ Contrato `LLM.complete(messages, opts)`:
 - `OpenAI` (`"provider" => "openai"`): `POST {base_url}/chat/completions` com `Authorization: Bearer $OPENAI_API_KEY` (se a chave existir), `User-Agent: supervised-agents/<versão>`, `x-opencode-session: <session_id>` (quando houver `session_id`/`OPENCODE_SESSION_ID`), `tools` no formato function calling e mensagens convertidas de/para o formato interno. O gateway OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) exige `x-opencode-session`; o `session_id` é gerado uma vez por run e persistido em `runs.config`, permanecendo estável entre resumes. `arguments` JSON inválido vira `{"__raw": "..."}` e é rejeitado pela validação de ferramenta, virando `tool_rejected` e dando chance ao modelo de corrigir.
 - O `OpenAI` não persiste a chave; `Runtime#normalize_config` remove `api_key` antes de gravar `runs.config`. A validação de `start_run` exige `OPENAI_API_KEY` apenas quando o host é `api.openai.com`.
 
-Schemas em `Tools.schemas_for(role)`:
+Schemas em `Tools.schemas_for(role, capabilities: ...)`:
 
-| Papel | Ferramentas |
-| --- | --- |
-| `supervisor` | `delegate(name: string, task: string)`, `finish(answer: string)` |
-| `subagent` | `note(note: string)`, `finish(result: string)` |
+| Papel | Ferramentas de controle | Capacidades (se habilitadas e permitidas ao papel) |
+| --- | --- | --- |
+| `supervisor` | `delegate(name: string, task: string)`, `finish(answer: string)` | ex.: `web_search(query, max_results)` |
+| `subagent` | `note(note: string)`, `finish(result: string)` | ex.: `web_search(query, max_results)` |
+
+### 9.1 Capacidades registráveis
+
+`Tools::Capability` encapsula nome, descrição, JSON Schema, papéis (`roles: [:supervisor, :subagent]`, `[:subagent]`, `[:supervisor]`) e um handler `(arguments, context) -> Hash`. `Tools::Registry` mantém o registro global thread-safe (`Tools.register`, `Tools.unregister`, `Tools.capability`, `Tools.capabilities`). O runtime valida os nomes em `normalize_config` (desconhecido → `ArgumentError`), persiste-os em `runs.config["capabilities"]` e os propaga via `opts["capabilities"]` ao provedor; `Tools.openai_tools(role, capabilities:)` adiciona somente as capacidades habilitadas e permitidas àquele papel.
+
+Quando o modelo chama uma capacidade, `SupervisorAgent#process_capability` ou `Subagent#execute_capability` usa `Tools.invoke_capability(name, arguments, role:, enabled:, context:)`. O `context` entregue ao handler contém `run_id`, `agent_id`, `agent_name`, `role`, `generation`, `step`, `config` e `store`. O resultado (`Hash` JSON-serializável; `{"ok"=>false,"error"=>...}` em exceção/resultado inválido) vira mensagem `tool` e é commitado com `capability_executed` (`capability`, `ok`, `duration_ms`). Capacidade não habilitada ou de outro papel vira `tool_rejected`. Como a capability roda antes do checkpoint da mensagem `tool`, a execução é *at-least-once* em caso de crash nessa janela; efeitos externos devem usar idempotência/outbox.
+
+Capacidade embutida `web_search` (`tools/web_search.rb`): GET no DuckDuckGo HTML (fallback para `lite`), parsing de título/URL/snippet, decodificação de redirect `uddg` e entidades HTML, `max_results` 1–10. `SUPERVISED_AGENTS_SEARCH_ENDPOINT` substitui o endpoint (usado nos testes com stub HTTP local). O experimento Ractor não suporta capacidades ainda — `RactorExperiment::Runtime` rejeita `capabilities` não vazias.
 
 Nomes de subagentes são normalizados (`Tools.normalize_name`): minúsculas, ASCII, espaços/não-alfanuméricos viram `_`, limite de 32 caracteres, regex `[a-z0-9][a-z0-9_-]{0,31}`. Isso permite reutilizar o mesmo nome de forma idempotente e evita colisões/entradas estranhas no SQLite.
 
@@ -467,6 +476,7 @@ Nomes de subagentes são normalizados (`Tools.normalize_name`): minúsculas, ASC
 - **Unidade de ator** (`test/actor_test.rb`): mailbox, timeout, crash, `on_exit`, `interrupt!`.
 - **Store** (`test/store_test.rb`): persistência, schema, transações, orçamento, estados.
 - **LLM** (`test/llm_test.rb`, `test/openai_end_to_end_test.rb`): parsing/encoding, HTTP com stub, tools, chamadas reais de rede no runtime com `provider=openai`.
+- **Capacidades** (`test/tools_capability_test.rb`): registro/validação, resolução por papel/lista habilitada, schemas, tratamento de erro, `web_search` com stub HTML/lite e fluxo de runtime com `capability_executed`/`tool_rejected`.
 - **Runtime/supervisão** (`test/runtime_test.rb`, `test/supervision_test.rb`): demo, fallback, timeout, validações, `resume` in-process, `SIGUSR1`/`SIGUSR2`, crash de `RunSupervisor`, orçamentos.
 - **Processo SO real** (`test/integration/os_signals_test.rb`): `Process.spawn` do CLI, `Process.kill` com `USR1`, `USR2`, `TERM`, `KILL`, leitura do SQLite em disco e `resume` em novo processo.
 - **CLI** (`test/cli_test.rb`): comandos, JSON, códigos de saída e mensagens de erro.

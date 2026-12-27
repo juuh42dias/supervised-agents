@@ -1102,7 +1102,12 @@ module SupervisedAgents
         raw = {}
         (config || {}).each { |key, value| raw[key.to_s] = value }
         raw.delete("api_key")
+        requested_capabilities = Array(raw["capabilities"]).map(&:to_s).reject(&:empty?)
+        unless requested_capabilities.empty?
+          raise ArgumentError, "capabilities ainda não são suportadas no experimento Ractor: #{requested_capabilities.join(", ")}"
+        end
         merged = base.merge(raw)
+        merged["capabilities"] = []
 
         SupervisedAgents::Runtime::NUMERIC_KEYS.each do |key|
           merged[key] = begin

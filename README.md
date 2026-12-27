@@ -174,7 +174,8 @@ Opções úteis de `run` (veja `run --help`):
 | --- | --- | --- |
 | `--db PATH` | `./supervised_agents.db` ou `$SUPERVISED_AGENTS_DB` | arquivo SQLite |
 | `--provider mock\|openai` | `mock` | provedor de LLM |
-| `--scenario demo\|fault\|fast\|slow\|always_fail` | `demo` | comportamento do provedor `mock` |
+| `--scenario demo\|fault\|fast\|slow\|always_fail\|capability` | `demo` | comportamento do provedor `mock` |
+| `--capability NOME` | nenhuma | ativa uma capacidade registrada (repetível; ex.: `--capability web_search`) |
 | `--latency-ms N` | `0` | latência simulada por chamada no `mock` |
 | `--max-restarts N` | `3` | orçamento de reinícios (subagentes, root e topo) |
 | `--max-steps N` | `12` | limite de passos de LLM por agente |
@@ -239,6 +240,54 @@ bundle exec bin/supervised-agents run "Planeje o lançamento de um café gelado.
 - O endpoint Go exige `x-opencode-session` (sem ele: `HTTP 400 MissingSessionID`); o header é enviado automaticamente pelo provedor.
 - A chave continua sendo lida apenas de `OPENAI_API_KEY`/ambiente e nunca é gravada no SQLite, nos eventos ou nos relatórios.
 - Prova real completa (3 execuções com `glm-5.3-flash`, `SIGUSR1` em subagente durante chamada HTTP real, `SIGUSR2` no supervisor com resultados já persistidos, 13/13 checks): [`docs/PROOFS_REAL_LLM.md`](docs/PROOFS_REAL_LLM.md); script reproduzível em [`scripts/real_llm_failure_proof.rb`](scripts/real_llm_failure_proof.rb).
+
+### Capacidades (tools) extensíveis
+
+Além das ferramentas de controle (`delegate`, `note`, `finish`), o runtime tem um registro de **capacidades** em [`lib/supervised_agents/tools.rb`](lib/supervised_agents/tools.rb). Cada capacidade é uma instância de `Tools::Capability` com nome, descrição, JSON Schema dos argumentos, papéis permitidos (`supervisor` e/ou `subagent`) e um handler Ruby. O registro é global e thread-safe (`Tools.register`, `Tools.capability`, `Tools.capabilities`, `Tools.unregister`).
+
+Habilitando por run (CLI ou API):
+
+```bash
+bundle exec bin/supervised-agents run "Pesquise cafeterias para trabalhar com notebook em <cidade>" \
+  --provider openai --base-url https://opencode.ai/inference/go/openai/v1 --model glm-5.3-flash \
+  --capability web_search --db ./state.db
+```
+
+```ruby
+runtime.start_run("...", config: { "capabilities" => ["web_search"] })
+```
+
+O que acontece:
+
+- `Runtime#normalize_config` valida os nomes no registro (nome desconhecido → `ArgumentError` antes de criar o run) e persiste `capabilities` em `runs.config`;
+- o provedor `openai` injeta os schemas das capacidades habilitadas **apenas nos papéis permitidos** (`Tools.openai_tools(role, capabilities: ...)`); os prompts também mencionam as capacidades quando habilitadas;
+- quando o modelo chama uma capacidade habilitada/permitida, o ator executa o handler com `(arguments, context)` — `context` traz `run_id`, `agent_id`, `agent_name`, `role`, `generation`, `step`, `config` e `store`;
+- o resultado vira uma mensagem `tool` JSON no contexto, é commitado no checkpoint (`capability_executed` com `capability`, `ok`, `duration_ms`, `generation`, `step`) e o LLM continua;
+- capacidade desconhecida, desabilitada ou não permitida para o papel vira `tool_rejected`; exceção no handler ou resultado não serializável vira `{"ok" => false, "error" => ...}` para o LLM, sem derrubar o ator.
+
+**Capacidade embutida `web_search`:** busca no DuckDuckGo HTML (com fallback para o endpoint lite), sem chave de API. Argumentos: `query` (obrigatório) e `max_results` (1–10, default 5). Retorna `{ok, query, source, count, results: [{rank, title, url, snippet}]}`. É *best-effort* (pode receber captcha/rate limit) e os resultados devem ser verificados nas URLs antes de confirmar horários/regras. Para testes/proxy, `SUPERVISED_AGENTS_SEARCH_ENDPOINT` sobrescreve o endpoint.
+
+Validado com LLM real (`glm-5.3-flash` via OpenCode Go, `--capability web_search`): o supervisor chamou `web_search` diretamente (`capability_executed ok=true duration_ms=627.1`) e devolveu 3 resultados reais com URLs (`run_dfe1d801928d`).
+
+Adicionando uma capacidade nova (antes de criar o `Runtime`):
+
+```ruby
+SupervisedAgents::Tools.register(
+  name: "http_get",
+  description: "Faz GET de uma URL http(s) e devolve status e corpo truncado.",
+  parameters: {
+    "type" => "object",
+    "properties" => { "url" => { "type" => "string" } },
+    "required" => ["url"]
+  },
+  roles: [:subagent]
+) do |args, ctx|
+  # ctx[:run_id], ctx[:agent_id], ctx[:step] podem compor idempotency keys
+  { "ok" => true, "url" => args["url"] } # deve ser JSON-serializável
+end
+```
+
+Regras do registro: nomes seguem `[a-z0-9][a-z0-9_-]{0,31}` e não podem colidir com `delegate`, `finish` ou `note`; registro duplicado levanta `ArgumentError`; use `Tools.unregister("nome")` para remover (útil em testes). Handlers podem ser chamados concorrentemente por vários atores, então precisam ser thread-safe. A execução da capacidade ocorre **antes** do checkpoint da mensagem `tool`: se o processo morrer durante/depois do efeito e antes do commit, ela roda de novo na retomada (*at-least-once*) — para efeitos externos, use `ctx[:run_id]`/`ctx[:agent_id]`/`ctx[:step]` como idempotency key ou um outbox no handler. O experimento com Ractor ainda não suporta capacidades (`ArgumentError` se configuradas).
 
 ### Testando sinais Unix na prática
 
@@ -326,6 +375,7 @@ A suíte cobre unidade, integração e processo SO real:
 | `test/actor_test.rb` | mailbox serializada, `call`/`cast`, crash propaga `RemoteError` e dispara `on_exit`, `interrupt!` libera ator bloqueado e é seguro imediatamente após o `start` (inclusive antes da thread entrar no loop) |
 | `test/store_test.rb` | WAL, persistência entre conexões, checkpoints atômicos, idempotência de subagente por nome, orçamento de reinícios, `interrupt_active_runs!`, `reopen_run!`, `fail_run_system!` |
 | `test/llm_test.rb` | validação de nomes e schemas, encoding/decoding OpenAI-compatible, POST HTTP real contra stub local, erro HTTP → `LLM::Error`, respostas do mock |
+| `test/tools_capability_test.rb` | registro/validação de `Tools::Capability`, resolução por papel e lista habilitada, schema OpenAI por papel, handler com exceção/resultado inválido → `ok:false`, `web_search` contra stub HTML (formato html e lite, redirect `uddg`, entidades, erro HTTP, sem resultados) e runtime mock com `--capability`/`capability_executed` |
 | `test/openai_end_to_end_test.rb` | runtime completo usando `--provider openai` contra um endpoint OpenAI-compatible local: 6 chamadas HTTP, tools corretas, `tool_call_id`s correlacionados, subagentes concluindo |
 | `test/runtime_test.rb` | demo com crash do `pesquisador` (nota não refeita), cenário sem falhas, `always_fail` com fallback, timeout/validações, `resume` após abandono, shutdown imediato após `start`, merge de configuração |
 | `test/supervision_test.rb` | `SIGUSR1`/`SIGUSR2` em processo, crash do `RunSupervisor` com restart de topo, orçamento de topo esgotado, orçamento do root com `max_restarts=0`, shutdown bloqueando restart agendado |
@@ -333,7 +383,7 @@ A suíte cobre unidade, integração e processo SO real:
 | `test/integration/os_signals_test.rb` | **processo SO real** com `SIGUSR1`, `SIGUSR2`, `SIGTERM` + `resume` e `SIGKILL` + `resume`, verificando gerações, eventos e que a nota do passo 1 foi executada exatamente uma vez |
 | `test/ractor_experiment_test.rb` | experimento com Ractors: demo, `SIGUSR1` real, `SIGUSR2` com contexto pré-carregado, crash inesperado do Ractor supervisor, `SIGTERM` + `resume`, fallback; `Ractor.count` volta a 1 |
 
-Resultado observado na última execução local (Ruby 4.0.10, macOS): **54 testes, 888 asserções, 0 falhas** em ~21,7 s. As provas com sinais reais, os números atualizados e os comandos de reprodução estão em [`docs/PROOFS.md`](docs/PROOFS.md). A prova com LLM real (rede + chave, fora da suíte) está em [`docs/PROOFS_REAL_LLM.md`](docs/PROOFS_REAL_LLM.md).
+Resultado observado na última execução local (Ruby 4.0.10, macOS): **61 testes, 1021 asserções, 0 falhas** em ~21,7 s. As provas com sinais reais, os números atualizados e os comandos de reprodução estão em [`docs/PROOFS.md`](docs/PROOFS.md). A prova com LLM real (rede + chave, fora da suíte) está em [`docs/PROOFS_REAL_LLM.md`](docs/PROOFS_REAL_LLM.md).
 
 ### Experimento com Ractor
 

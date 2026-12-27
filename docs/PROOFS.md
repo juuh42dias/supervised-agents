@@ -19,14 +19,14 @@ Ambiente da última execução registrada:
 Saída da suíte completa:
 
 ```text
-Run options: --seed 59462
+Run options: --seed 19637
 
 # Running:
 
-......................................................
-Finished in 21.665692s, 2.4924 runs/s, 40.9865 assertions/s.
+.............................................................
+Finished in 21.674065s, 2.8144 runs/s, 47.1070 assertions/s.
 
-54 runs, 888 assertions, 0 failures, 0 errors, 0 skips
+61 runs, 1021 assertions, 0 failures, 0 errors, 0 skips
 ```
 
 A suíte inclui testes de unidade, um teste do runtime com provedor OpenAI-compatible contra um servidor HTTP stub local e **quatro testes de integração que spawnam o processo SO real do CLI e enviam sinais Unix reais** (`USR1`, `USR2`, `TERM`, `KILL`).
@@ -212,6 +212,18 @@ Testes em `test/store_test.rb` (`8 runs, 112 assertions` no arquivo):
 - `interrupt_active_runs!` só afeta runs ativos (não toca runs concluídos), grava `shutdown_requested` e `reopen_run!` reabre apenas runs não terminais;
 - `fail_run_system!` marca run e agentes ativos como `failed` e registra `run_failed` com `source="runtime_supervisor"`;
 - `reset!` limpa as tabelas para testes.
+
+## Prova 7 — capacidades registráveis (`Tools::Capability`)
+
+Arquivo: `test/tools_capability_test.rb` (`7 runs, 133 assertions`). Cobre:
+
+- registro de capabilities com nome/descrição/JSON Schema/papéis/handler e rejeição de nome reservado (`delegate`, `finish`, `note`), inválido ou duplicado;
+- resolução por papel (`supervisor`/`subagent`) e por lista `capabilities` do run; schemas injetados apenas no papel permitido;
+- handler que levanta exceção ou devolve valor não serializável em JSON vira `{"ok":false,"error":...}` sem derrubar o ator;
+- `web_search` contra stub HTTP local: parsing do HTML (títulos com `<b>`, entidades, redirect `uddg`), limite `max_results`, formato `lite` como fallback, HTTP 500 e busca sem resultados;
+- runtime com `scenario=capability`: executa a capability no subagente, persiste `capability_executed` (`ok`, `duration_ms`, `generation`, `step`) e a mensagem `tool` no contexto; capability de outro papel gera `tool_rejected`; nome desconhecido em `config["capabilities"]` falha antes de criar o run.
+
+Validação ao vivo com LLM real (`glm-5.3-flash` via OpenCode Go, `--capability web_search`, run `run_dfe1d801928d`): o supervisor chamou `web_search` diretamente (`capability_executed ok=true duration_ms=627.1`), recebeu resultados reais do DuckDuckGo e respondeu com 3 títulos, URLs e resumos (ex.: `laptopfriendly.com/pt/brazil/curitiba/cafes`). Em outro run sem cidade informada (`run_5d9bff0b714e`), o supervisor preferiu perguntar a cidade antes de listar lugares (5 eventos, sem chamada de ferramenta). A busca ao vivo é *best-effort*; a suíte usa stub local para não depender de rede.
 
 ## Limitações das provas
 

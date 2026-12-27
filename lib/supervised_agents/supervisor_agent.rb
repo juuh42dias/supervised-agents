@@ -130,9 +130,32 @@ module SupervisedAgents
       when "finish"
         process_finish(item)
       else
-        resolve_tool(item, { "ok" => false, "error" => "ferramenta desconhecida ou não permitida: #{item["name"]}" },
-                     event_type: "tool_rejected")
+        process_capability(item)
       end
+    end
+
+    def process_capability(item)
+      arguments = item["arguments"].is_a?(Hash) ? item["arguments"] : {}
+      outcome = Tools.invoke_capability(
+        item["name"], arguments,
+        role: "supervisor",
+        enabled: @config["capabilities"] || [],
+        context: {
+          run_id: @run_id, agent_id: @root[:id], agent_name: "supervisor", role: "supervisor",
+          generation: @root[:generation], step: @step, config: @config, store: @store
+        }
+      )
+      if outcome.nil?
+        return resolve_tool(item, { "ok" => false, "error" => "ferramenta desconhecida ou não permitida: #{item["name"]}" },
+                            event_type: "tool_rejected")
+      end
+
+      result = outcome[:result]
+      resolve_tool(item, result, event_type: "capability_executed", extra: {
+        "capability" => outcome[:capability].name,
+        "ok" => result["ok"] == true,
+        "duration_ms" => outcome[:duration_ms]
+      })
     end
 
     def process_finish(item)
@@ -168,7 +191,7 @@ module SupervisedAgents
         parent_id: @root[:id],
         name: name,
         task: task,
-        system_prompt: Prompts.subagent_system(name),
+        system_prompt: Prompts.subagent_system(name, capabilities: @config["capabilities"] || []),
         user_prompt: Prompts.subagent_user(task)
       )
       item["agent_id"] = agent[:id]
