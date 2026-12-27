@@ -206,6 +206,7 @@ class RuntimeTest < Minitest::Test
     run = store_run(run_id)
     assert_equal 0, run[:config]["max_restarts"]
     assert_equal 12, run[:config]["max_steps"]
+    assert_match(/\Ases_[0-9a-f]{24}\z/, run[:config]["session_id"])
     assert_equal 1, runtime.default_config["max_restarts"]
   end
 end

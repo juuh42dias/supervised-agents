@@ -5,7 +5,14 @@ module SupervisedAgents
   module Tools
     NAME_PATTERN = /\A[a-z0-9][a-z0-9_-]{0,31}\z/.freeze
 
-    SUPERVISOR_TOOLS = [
+    # Transliteração simples e Ractor-safe (evita UnicodeNormalize, que usa
+    # constantes não-shareable e falharia em Ractors não-main).
+    ACCENT_FROM = "áàâãäåéèêëíìîïóòôõöúùûüçñýÿ".freeze
+    ACCENT_TO = %w[aaaaaa eeee iiii ooooo uuuu c n yy].join.freeze
+
+    # Constantes precisam ser deep-shareable para poderem ser lidas de
+    # Ractors não-main (ver docs/RACTOR_EXPERIMENT.md).
+    SUPERVISOR_TOOLS = Ractor.make_shareable([
       {
         "name" => "delegate",
         "description" => "Cria (ou retoma) um subagente durável para executar uma tarefa. " \
@@ -30,9 +37,9 @@ module SupervisedAgents
           "required" => %w[answer]
         }
       }
-    ].freeze
+    ].freeze)
 
-    SUBAGENT_TOOLS = [
+    SUBAGENT_TOOLS = Ractor.make_shareable([
       {
         "name" => "note",
         "description" => "Registra uma nota no contexto durável. Use para preservar descobertas antes de concluir.",
@@ -55,7 +62,7 @@ module SupervisedAgents
           "required" => %w[result]
         }
       }
-    ].freeze
+    ].freeze)
 
     module_function
 
@@ -79,9 +86,8 @@ module SupervisedAgents
     # Normaliza nomes de subagentes para algo estável no SQLite e na Registry.
     # Retorna nil quando não sobra um nome válido.
     def normalize_name(raw)
-      ascii = raw.to_s.strip.unicode_normalize(:nfkd)
-                 .encode("ASCII", invalid: :replace, undef: :replace, replace: "")
-      candidate = ascii.downcase.gsub(/[^a-z0-9_-]+/, "_").gsub(/\A[_-]+|[_-]+\z/, "")
+      ascii = raw.to_s.strip.downcase.tr(ACCENT_FROM, ACCENT_TO)
+      candidate = ascii.gsub(/[^a-z0-9_-]+/, "_").gsub(/\A[_-]+|[_-]+\z/, "")
       candidate = candidate[0, 32].to_s.gsub(/[_-]+\z/, "")
       NAME_PATTERN.match?(candidate) ? candidate : nil
     end

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "securerandom"
 require "uri"
 
 module SupervisedAgents
@@ -57,6 +58,7 @@ module SupervisedAgents
       raise ArgumentError, "goal não pode ser vazio" if goal.nil? || goal.to_s.strip.empty?
 
       effective = normalize_config(config, base: @default_config)
+      effective["session_id"] ||= "ses_#{SecureRandom.hex(12)}"
       validate_provider!(effective)
 
       run = @store.create_run!(
@@ -328,6 +330,7 @@ module SupervisedAgents
       merged["scenario"] = (merged["scenario"] || "demo").to_s
       merged["model"] = (merged["model"] || "gpt-4o-mini").to_s
       merged["base_url"] = merged["base_url"]&.to_s
+      merged["session_id"] = merged["session_id"].to_s if merged["session_id"]
 
       unless LLM::PROVIDERS.include?(merged["provider"])
         raise ArgumentError, "provedor inválido: #{merged["provider"].inspect} (use: #{LLM::PROVIDERS.join(", ")})"

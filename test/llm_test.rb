@@ -122,7 +122,7 @@ class LLMTest < Minitest::Test
         [{ "role" => "user", "content" => "olá" }],
         {
           "provider" => "openai", "base_url" => "http://127.0.0.1:#{port}/v1/", "api_key" => "sk-teste",
-          "model" => "modelo-teste", "role" => "subagent"
+          "model" => "modelo-teste", "role" => "subagent", "session_id" => "ses_teste_123"
         }
       )
       assert_equal "call_42", result["tool_calls"].first["id"]
@@ -133,6 +133,8 @@ class LLMTest < Minitest::Test
       assert_equal "POST", request[:request_line].split[0]
       assert_equal "/v1/chat/completions", request[:request_line].split[1]
       assert_equal "Bearer sk-teste", request[:headers]["authorization"]
+      assert_equal "ses_teste_123", request[:headers]["x-opencode-session"]
+      assert_match(%r{\Asupervised-agents/\d+\.\d+\.\d+\z}, request[:headers]["user-agent"])
       assert_equal "modelo-teste", request[:body]["model"]
       assert_equal "auto", request[:body]["tool_choice"]
       assert_equal %w[note finish], request[:body]["tools"].map { |t| t.dig("function", "name") }

@@ -40,6 +40,9 @@ module SupervisedAgents
         request = Net::HTTP::Post.new(uri.request_uri)
         request["Content-Type"] = "application/json"
         request["Authorization"] = "Bearer #{api_key}" unless api_key.empty?
+        request["User-Agent"] = "supervised-agents/#{VERSION}"
+        session_id = (opts["session_id"] || ENV["OPENCODE_SESSION_ID"]).to_s
+        request["x-opencode-session"] = session_id unless session_id.empty?
         request.body = JSON.generate(body)
 
         response = http.request(request)
