@@ -256,7 +256,7 @@ delay_ms = min(base_backoff_ms * 2^(tentativa - 1), max_backoff_ms)
 - **Supervisão de topo (`RunSupervisor`):** tentativas ficam em `Runtime@top_restarts[run_id]` (memória do processo). Ao esgotar, `fail_run_system!` marca o run e os agentes ativos como `failed`.
 - **`resume`:** reinicia o contador de topo (novo processo) e não altera `restart_count` dos agentes; apenas gerações e status voltam a `running`.
 
-Configurações relevantes (`runs.config` JSON): `max_restarts` (default 3), `max_steps` (default 12), `base_backoff_ms` (100), `max_backoff_ms` (2000), `llm_timeout_ms` (120000), `latency_ms` (0, mock), `scenario` (`demo`), `provider` (`mock`), `model`, `base_url`. `api_key` é removida da configuração antes de persistir.
+Configurações relevantes (`runs.config` JSON): `max_restarts` (default 3), `max_steps` (default 12), `base_backoff_ms` (100), `max_backoff_ms` (2000), `llm_timeout_ms` (120000), `latency_ms` (0, mock), `scenario` (`demo`), `provider` (`mock`), `model`, `base_url`, `session_id` (`ses_<24 hex>`, gerado no `start_run`). `api_key` é removida da configuração antes de persistir.
 
 ## 6. Máquinas de estado
 
@@ -434,7 +434,7 @@ Contrato `LLM.complete(messages, opts)`:
   - `demo` / `fault`: `pesquisador` falha no passo 2 da geração 1; ao retomar, usa a nota do contexto para concluir;
   - `always_fail`: todo subagente falha em toda geração (testa orçamento + fallback);
   - `fast` / `slow` / outros: sem falhas simuladas; `latency_ms` controla o `sleep` por chamada.
-- `OpenAI` (`"provider" => "openai"`): `POST {base_url}/chat/completions` com `Authorization: Bearer $OPENAI_API_KEY` (se a chave existir), `tools` no formato function calling e mensagens convertidas de/para o formato interno. `arguments` JSON inválido vira `{"__raw": "..."}` e é rejeitado pela validação de ferramenta, virando `tool_rejected` e dando chance ao modelo de corrigir.
+- `OpenAI` (`"provider" => "openai"`): `POST {base_url}/chat/completions` com `Authorization: Bearer $OPENAI_API_KEY` (se a chave existir), `User-Agent: supervised-agents/<versão>`, `x-opencode-session: <session_id>` (quando houver `session_id`/`OPENCODE_SESSION_ID`), `tools` no formato function calling e mensagens convertidas de/para o formato interno. O gateway OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) exige `x-opencode-session`; o `session_id` é gerado uma vez por run e persistido em `runs.config`, permanecendo estável entre resumes. `arguments` JSON inválido vira `{"__raw": "..."}` e é rejeitado pela validação de ferramenta, virando `tool_rejected` e dando chance ao modelo de corrigir.
 - O `OpenAI` não persiste a chave; `Runtime#normalize_config` remove `api_key` antes de gravar `runs.config`. A validação de `start_run` exige `OPENAI_API_KEY` apenas quando o host é `api.openai.com`.
 
 Schemas em `Tools.schemas_for(role)`:
@@ -470,3 +470,5 @@ Nomes de subagentes são normalizados (`Tools.normalize_name`): minúsculas, ASC
 - **Runtime/supervisão** (`test/runtime_test.rb`, `test/supervision_test.rb`): demo, fallback, timeout, validações, `resume` in-process, `SIGUSR1`/`SIGUSR2`, crash de `RunSupervisor`, orçamentos.
 - **Processo SO real** (`test/integration/os_signals_test.rb`): `Process.spawn` do CLI, `Process.kill` com `USR1`, `USR2`, `TERM`, `KILL`, leitura do SQLite em disco e `resume` em novo processo.
 - **CLI** (`test/cli_test.rb`): comandos, JSON, códigos de saída e mensagens de erro.
+- **Experimento Ractor** (`test/ractor_experiment_test.rb` + `docs/RACTOR_EXPERIMENT.md`): mesma semântica de supervisão/retomada usando Ractors, `Ractor::Port` e interrupção cooperativa; verificado também `Ractor.count == 1` após shutdown.
+- **Prova real com LLM** (`scripts/real_llm_failure_proof.rb` + `docs/PROOFS_REAL_LLM.md`): execução manual com rede/chave contra OpenCode Go, injetando `SIGUSR1`/`SIGUSR2` reais durante chamadas HTTP reais.

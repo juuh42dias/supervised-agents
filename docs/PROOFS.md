@@ -19,14 +19,14 @@ Ambiente da última execução registrada:
 Saída da suíte completa:
 
 ```text
-Run options: --seed 16433
+Run options: --seed 59462
 
 # Running:
 
-................................................
-Finished in 16.536072s, 2.9027 runs/s, 48.0767 assertions/s.
+......................................................
+Finished in 21.665692s, 2.4924 runs/s, 40.9865 assertions/s.
 
-48 runs, 795 assertions, 0 failures, 0 errors, 0 skips
+54 runs, 888 assertions, 0 failures, 0 errors, 0 skips
 ```
 
 A suíte inclui testes de unidade, um teste do runtime com provedor OpenAI-compatible contra um servidor HTTP stub local e **quatro testes de integração que spawnam o processo SO real do CLI e enviam sinais Unix reais** (`USR1`, `USR2`, `TERM`, `KILL`).
@@ -218,4 +218,6 @@ Testes em `test/store_test.rb` (`8 runs, 112 assertions` no arquivo):
 - A demo e os testes de integração usam o provedor `mock` com latência simulada; o provedor OpenAI-compatible é provado contra um stub HTTP local, não contra uma API paga real.
 - O `SIGKILL` é enviado ao processo Ruby do CLI; não há teste de queda de energia/kernel, mas o caminho de recuperação é o mesmo (WAL + `resume`).
 - Os testes de integração dependem de sinais POSIX e de `Process.spawn`; foram executados em macOS. O código usa apenas APIs POSIX suportadas em Linux (`SIGUSR1`, `SIGUSR2`, `SIGTERM`, `SIGKILL`, `SIGHUP`, `SIGINT`).
-- O tempo total da suíte pode variar conforme a máquina (a última execução levou ~16,5 s, dominada pelos 4 testes de integração com latência de 300 ms por chamada).
+- O tempo total da suíte pode variar conforme a máquina (a última execução levou ~21,7 s, incluindo os testes de integração com latência de 300 ms e os testes do experimento com Ractor).
+- O experimento com Ractor tem provas próprias em [`docs/RACTOR_EXPERIMENT.md`](RACTOR_EXPERIMENT.md).
+- A prova com LLM real (rede + chave `OPENCODE_API_KEY_SELF_AGENT` via OpenCode Go) está em [`docs/PROOFS_REAL_LLM.md`](PROOFS_REAL_LLM.md) e não faz parte da suíte automatizada.

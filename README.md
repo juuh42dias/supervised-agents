@@ -11,7 +11,7 @@ Um **agente supervisor** planeja, delega para **subagentes** e monitora cada ato
 
 > *Let it crash*, mas com contexto durável: a falha fica isolada no ator, o supervisor decide o restart e o SQLite guarda o que já foi consolidado.
 
-📐 [Arquitetura e invariantes](docs/ARCHITECTURE.md) · 🧪 [Provas executáveis e saídas observadas](docs/PROOFS.md)
+📐 [Arquitetura e invariantes](docs/ARCHITECTURE.md) · 🧪 [Provas executáveis e saídas observadas](docs/PROOFS.md) · 🧵 [Experimento com Ractor](docs/RACTOR_EXPERIMENT.md) · 🤖 [Prova real com LLM](docs/PROOFS_REAL_LLM.md)
 
 ---
 
@@ -221,8 +221,24 @@ bundle exec bin/supervised-agents run "Planeje o lançamento" \
 - Ferramentas do subagente: `note(note)` e `finish(result)`.
 - `OPENAI_API_KEY` é lida do ambiente a cada chamada e nunca vai para o SQLite.
 - Se o endpoint for `api.openai.com` e não houver `OPENAI_API_KEY`, o `run` falha na validação antes de criar o run.
+- O provedor envia `User-Agent: supervised-agents/<versão>` e `x-opencode-session: ses_<24 hex>`. O `session_id` é gerado uma vez por run e persistido em `runs.config` (estável entre `resume`s; não é segredo).
 
-O caminho HTTP do provedor é coberto por um servidor stub local em [`test/openai_end_to_end_test.rb`](test/openai_end_to_end_test.rb); a suíte não faz chamadas pagas.
+O caminho HTTP do provedor é coberto por um servidor stub local em [`test/openai_end_to_end_test.rb`](test/openai_end_to_end_test.rb).
+
+#### OpenCode Go (validado com LLM real)
+
+O gateway do OpenCode Go expõe Chat Completions em `https://opencode.ai/inference/go/openai/v1` e aceita a chave `OPENCODE_API_KEY_SELF_AGENT` como Bearer token. Descoberta importante durante a prova: o tier **gratuito** do OpenCode recusa clientes externos com `HTTP 429 FreeUsageLimitError` (“Free models work in OpenCode”), e modelos pagos avulsos exigem saldo; para acesso fora do cliente oficial é preciso usar o plano **Go** (ou modelos pagos).
+
+```bash
+export OPENAI_API_KEY="$OPENCODE_API_KEY_SELF_AGENT"
+bundle exec bin/supervised-agents run "Planeje o lançamento de um café gelado..." \
+  --provider openai --base-url https://opencode.ai/inference/go/openai/v1 \
+  --model glm-5.3-flash --db ./state.db
+```
+
+- O endpoint Go exige `x-opencode-session` (sem ele: `HTTP 400 MissingSessionID`); o header é enviado automaticamente pelo provedor.
+- A chave continua sendo lida apenas de `OPENAI_API_KEY`/ambiente e nunca é gravada no SQLite, nos eventos ou nos relatórios.
+- Prova real completa (3 execuções com `glm-5.3-flash`, `SIGUSR1` em subagente durante chamada HTTP real, `SIGUSR2` no supervisor com resultados já persistidos, 13/13 checks): [`docs/PROOFS_REAL_LLM.md`](docs/PROOFS_REAL_LLM.md); script reproduzível em [`scripts/real_llm_failure_proof.rb`](scripts/real_llm_failure_proof.rb).
 
 ### Testando sinais Unix na prática
 
@@ -315,8 +331,20 @@ A suíte cobre unidade, integração e processo SO real:
 | `test/supervision_test.rb` | `SIGUSR1`/`SIGUSR2` em processo, crash do `RunSupervisor` com restart de topo, orçamento de topo esgotado, orçamento do root com `max_restarts=0`, shutdown bloqueando restart agendado |
 | `test/cli_test.rb` | `demo`, `run --json`, `status`, `inspect`, `resume` sem pendências, exit code 1 em run falho, erros de opções/DB, ajuda/versão |
 | `test/integration/os_signals_test.rb` | **processo SO real** com `SIGUSR1`, `SIGUSR2`, `SIGTERM` + `resume` e `SIGKILL` + `resume`, verificando gerações, eventos e que a nota do passo 1 foi executada exatamente uma vez |
+| `test/ractor_experiment_test.rb` | experimento com Ractors: demo, `SIGUSR1` real, `SIGUSR2` com contexto pré-carregado, crash inesperado do Ractor supervisor, `SIGTERM` + `resume`, fallback; `Ractor.count` volta a 1 |
 
-Resultado observado na última execução local (Ruby 4.0.10, macOS): **48 testes, 795 asserções, 0 falhas** em ~16,5 s. As provas com sinais reais, os números atualizados e os comandos de reprodução estão em [`docs/PROOFS.md`](docs/PROOFS.md).
+Resultado observado na última execução local (Ruby 4.0.10, macOS): **54 testes, 888 asserções, 0 falhas** em ~21,7 s. As provas com sinais reais, os números atualizados e os comandos de reprodução estão em [`docs/PROOFS.md`](docs/PROOFS.md). A prova com LLM real (rede + chave, fora da suíte) está em [`docs/PROOFS_REAL_LLM.md`](docs/PROOFS_REAL_LLM.md).
+
+### Experimento com Ractor
+
+Além do runtime principal (atores em threads), o repositório traz um experimento executável que troca os atores por **Ractors** no Ruby 4.0 (`Ractor::Port` como mailbox, Ractors aninhados supervisor → subagentes, SQLite por Ractor, interrupção cooperativa em checkpoints):
+
+```bash
+bundle exec ruby experiments/ractor/demo.rb
+bundle exec ruby -Ilib:test test/ractor_experiment_test.rb
+```
+
+O experimento reproduz a demo (falha do `pesquisador`, spawn da geração 2 e retomada do contexto), `SIGUSR1`/`SIGUSR2`/`SIGTERM` + `resume` e o fallback por orçamento esgotado, com `Ractor.count` voltando a 1 ao final. Achados e limitações (API experimental, `sqlite3 >= 2.12`, ausência de `Ractor#raise`/`kill` → interrupção só após o retorno da chamada em voo, constantes deep-shareable, `UnicodeNormalize` não-shareable) estão em [`docs/RACTOR_EXPERIMENT.md`](docs/RACTOR_EXPERIMENT.md). O runtime de threads continua sendo o padrão.
 
 ---
 
