@@ -1,6 +1,6 @@
 # Experimento: atores com Ractor (Ruby 4.0)
 
-Este documento registra o experimento de trocar as threads de ator por **Ractors** no modo agêntico supervisionado. O runtime principal (threads + GenServer-like) continua sendo o padrão do projeto; o experimento vive em [`experiments/ractor/`](../experiments/ractor) e é testado em [`test/ractor_experiment_test.rb`](../test/ractor_experiment_test.rb).
+Este documento registra o experimento de trocar as threads de ator por **Ractors** no modo agêntico supervisionado. É uma exploração dentro do projeto de estudos e provas de conceito (PoC) `supervised-agents`. O runtime principal (threads + GenServer-like) continua sendo o padrão do projeto; o experimento vive em [`experiments/ractor/`](../experiments/ractor) e é testado em [`test/ractor_experiment_test.rb`](../test/ractor_experiment_test.rb).
 
 ## Como rodar
 

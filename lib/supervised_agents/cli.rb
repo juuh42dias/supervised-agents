@@ -419,7 +419,7 @@ module SupervisedAgents
 
     def print_help(io = @out)
       io.puts <<~HELP
-        supervised-agents #{VERSION} — orquestrador agentico supervisionado (Actor Model + SQLite)
+        supervised-agents #{VERSION} — projeto de estudos/PoC: orquestrador agentico supervisionado (Actor Model + SQLite)
 
         Uso:
           supervised-agents demo [OBJETIVO]        Executa a demo com falha simulada e retomada

@@ -4,6 +4,9 @@
 ![Ruby](https://img.shields.io/badge/Ruby-%E2%89%A5%203.2-CC342D?logo=ruby&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL%20%2B%20FULL-003B57?logo=sqlite&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-green)
+![Estudos e PoC](https://img.shields.io/badge/projeto-estudos%20%26%20PoC-orange)
+
+> **Projeto de estudos e provas de conceito (PoC).** Este repositório foi criado para aprender, experimentar e demonstrar conceitos de Actor Model, GenServer-like, supervision trees, execução durável, SQLite, Ractor e capacidades registráveis em Ruby. Não é um runtime de produção nem uma biblioteca madura para cargas críticas — use como referência educacional e base para novos experimentos.
 
 Mini orquestrador agêntico supervisionado em Ruby, inspirado em **Actor Model**, **GenServer** e **supervision trees** do Elixir/Erlang.
 
@@ -400,6 +403,7 @@ O experimento reproduz a demo (falha do `pesquisador`, spawn da geração 2 e re
 
 ## Limitações e decisões de design
 
+- **Projeto para estudos e provas de conceito.** O objetivo é aprender e demonstrar os mecanismos (atores, supervisão, checkpoints, sinais, Ractor, capacidades), não competir com runtimes de produção. As decisões abaixo refletem esse escopo didático.
 - **Atores são threads, não processos SO por ator.** Cada ator tem mailbox e ciclo de vida próprios, mas todos vivem no processo Ruby do `Runtime`. `SIGKILL`/`SIGTERM`/`SIGUSR1`/`SIGUSR2` agem no processo SO; `SIGUSR1`/`SIGUSR2` são roteados pelo runtime para derrubar os atores correspondentes. Não é possível dar `kill -9` em um subagente individual sem matar o processo inteiro (use `SIGUSR1` ou mate o processo e faça `resume`).
 - **Um runtime ativo por banco.** Não há lock distribuído/lease no SQLite. Dois processos fazendo `resume` no mesmo banco ao mesmo tempo podem executar o mesmo run em duplicidade. O modelo assume um supervisor de processo (CLI) por arquivo de estado.
 - **LLM em voo é at-least-once.** Se o processo morrer durante a chamada ao provedor antes do commit da resposta, a chamada é repetida na retomada. Passos já commitados não são repetidos. As ferramentas atuais (`note`, `finish`, `delegate`) são idempotentes/lógicas; se você adicionar ferramentas com efeito externo (cobrança, e-mail etc.), use idempotency keys/outbox próprios.

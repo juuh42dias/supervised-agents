@@ -2,7 +2,11 @@
 
 Este documento descreve o modelo de atores, o protocolo de durabilidade, a máquina de estados, o schema SQLite e o catálogo de eventos do `supervised-agents`. Para visão geral e uso, veja o [README](../README.md).
 
+> **Projeto de estudos e provas de conceito (PoC).** O `supervised-agents` existe para estudar e demonstrar Actor Model, GenServer-like, supervisão, durabilidade e tolerância a falhas em Ruby. Não é um runtime de produção; as escolhas abaixo priorizam clareza, experimentação e provas executáveis.
+
 ## 1. Objetivo e não-objetivos
+
+**Natureza do projeto:** projeto de estudos e provas de conceito (PoC), sem compromisso de estabilidade de API ou uso em produção.
 
 **Objetivo:** um mini orquestrador local, didático e executável, que une:
 

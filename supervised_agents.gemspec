@@ -8,11 +8,12 @@ Gem::Specification.new do |spec|
   spec.authors = ["Juliana Dias"]
   spec.email = ["hello@juliana.dev"]
 
-  spec.summary = "Orquestrador agentico supervisionado com Actor Model, GenServer e SQLite."
+  spec.summary = "Projeto de estudos/PoC: orquestrador agentico supervisionado com Actor Model, GenServer e SQLite."
   spec.description = <<~DESC
-    Mini orquestrador em Ruby para execuções duráveis de agentes: um agente supervisor
-    monitora subagentes, reinicia atores que falham (inclusive por sinais Unix) e retoma
-    o trabalho a partir do último checkpoint persistido em SQLite.
+    Projeto de estudos e provas de conceito (PoC) em Ruby: mini orquestrador para execuções
+    duráveis de agentes, no qual um agente supervisor monitora subagentes, reinicia atores
+    que falham (inclusive por sinais Unix) e retoma o trabalho a partir do último checkpoint
+    persistido em SQLite. Não é destinado a produção.
   DESC
   spec.homepage = "https://github.com/juuh42dias/supervised-agents"
   spec.license = "MIT"

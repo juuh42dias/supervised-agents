@@ -1,6 +1,6 @@
 # Prova real: LLM conectado + falhas por sinais Unix + retomada de contexto
 
-Esta página registra a execução de ponta a ponta com **LLM real via HTTP**, usando a chave `OPENCODE_API_KEY_SELF_AGENT` fornecida no ambiente da autora. A chave **não** aparece neste documento, nos logs, no JSON de relatório nem no SQLite; o script lê `OPENAI_API_KEY` do ambiente, envia no header `Authorization` e nunca persiste o valor.
+Esta página registra a execução de ponta a ponta com **LLM real via HTTP**, usando a chave `OPENCODE_API_KEY_SELF_AGENT` fornecida no ambiente da autora. Trata-se de uma prova de conceito (PoC) do projeto de estudos `supervised-agents`: o objetivo é demonstrar o mecanismo de falha/retomada com um LLM real, não validar prontidão de produção. A chave **não** aparece neste documento, nos logs, no JSON de relatório nem no SQLite; o script lê `OPENAI_API_KEY` do ambiente, envia no header `Authorization` e nunca persiste o valor.
 
 Script reproduzível: [`scripts/real_llm_failure_proof.rb`](../scripts/real_llm_failure_proof.rb)
 

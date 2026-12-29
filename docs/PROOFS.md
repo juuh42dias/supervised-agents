@@ -1,6 +1,6 @@
 # Provas executáveis
 
-Esta página registra as provas observáveis do `supervised-agents`: o que foi executado, contra quais condições e qual foi o resultado. Tudo aqui é reproduzível localmente com `bundle exec rake test` ou com os comandos indicados.
+Esta página registra as provas observáveis do `supervised-agents`: o que foi executado, contra quais condições e qual foi o resultado. O projeto é de **estudos e provas de conceito (PoC)**; estas provas existem para demonstrar e ensinar os mecanismos, não para atestar prontidão de produção. Tudo aqui é reproduzível localmente com `bundle exec rake test` ou com os comandos indicados.
 
 ## Reprodução
 
