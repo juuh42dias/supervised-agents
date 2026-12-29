@@ -14,7 +14,7 @@ Um **agente supervisor** planeja, delega para **subagentes** e monitora cada ato
 
 > *Let it crash*, mas com contexto durável: a falha fica isolada no ator, o supervisor decide o restart e o SQLite guarda o que já foi consolidado.
 
-📐 [Arquitetura e invariantes](docs/ARCHITECTURE.md) · 🧪 [Provas executáveis e saídas observadas](docs/PROOFS.md) · 🧵 [Experimento com Ractor](docs/RACTOR_EXPERIMENT.md) · 🤖 [Prova real com LLM](docs/PROOFS_REAL_LLM.md)
+📐 [Arquitetura e invariantes](docs/ARCHITECTURE.md) · 🧭 [Caderno de decisões arquiteturais (HTML + Mermaid)](docs/decisoes-arquiteturais.html) · 🧪 [Provas executáveis e saídas observadas](docs/PROOFS.md) · 🧵 [Experimento com Ractor](docs/RACTOR_EXPERIMENT.md) · 🤖 [Prova real com LLM](docs/PROOFS_REAL_LLM.md)
 
 ---
 

@@ -1,6 +1,6 @@
 # Arquitetura e invariantes
 
-Este documento descreve o modelo de atores, o protocolo de durabilidade, a máquina de estados, o schema SQLite e o catálogo de eventos do `supervised-agents`. Para visão geral e uso, veja o [README](../README.md).
+Este documento descreve o modelo de atores, o protocolo de durabilidade, a máquina de estados, o schema SQLite e o catálogo de eventos do `supervised-agents`. Para visão geral e uso, veja o [README](../README.md). Para o raciocínio por trás de cada escolha, com diagramas Mermaid e trade-offs, abra o [Caderno de decisões arquiteturais](decisoes-arquiteturais.html).
 
 > **Projeto de estudos e provas de conceito (PoC).** O `supervised-agents` existe para estudar e demonstrar Actor Model, GenServer-like, supervisão, durabilidade e tolerância a falhas em Ruby. Não é um runtime de produção; as escolhas abaixo priorizam clareza, experimentação e provas executáveis.
 
