@@ -10,6 +10,12 @@ class RactorExperimentTest < Minitest::Test
 
   RactorExp = SupervisedAgents::RactorExperiment
 
+  def setup
+    skip "experimento Ractor é SQLite-only" if postgres_test_mode?
+
+    super
+  end
+
   def teardown
     @dispatcher&.uninstall!
     @ractor_runtimes&.reverse_each do |runtime|

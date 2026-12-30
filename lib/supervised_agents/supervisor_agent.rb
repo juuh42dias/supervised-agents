@@ -15,10 +15,11 @@ module SupervisedAgents
   # reinicia; o novo processo recarrega contexto, chamadas pendentes e
   # subagentes do SQLite.
   class SupervisorAgent < Actor
-    def initialize(run_id:, db_path:, fresh:, on_exit:)
+    def initialize(run_id:, fresh:, on_exit:, database: nil, migrate: true, db_path: nil)
       super(name: "supervisor:#{run_id}", on_exit: on_exit)
       @run_id = run_id
-      @db_path = db_path
+      @database = database || db_path
+      @auto_migrate = migrate
       @fresh = fresh
       @store = nil
       @workers = {}
@@ -30,11 +31,11 @@ module SupervisedAgents
     private
 
     def init_actor(_args)
-      @store = Store.new(@db_path)
+      @store = Store.new(@database, migrate: @auto_migrate)
       @run = @store.get_run(@run_id) or raise Store::Error, "run inexistente: #{@run_id}"
       @root = @store.get_agent_by_name(@run_id, "supervisor") or raise Store::Error, "agente supervisor ausente no run #{@run_id}"
 
-      if Store.terminal_run?(@run[:status]) || Store.terminal_agent?(@root[:status])
+      if !Store.running_run?(@run[:status]) || Store.terminal_agent?(@root[:status])
         stop(:normal)
       end
 
@@ -95,6 +96,8 @@ module SupervisedAgents
 
     def advance
       return if @stopping
+
+      ensure_run_running!
 
       run = @store.get_run(@run_id)
       if run.nil? || Store.terminal_run?(run[:status]) || Store.terminal_agent?(@root[:status])
@@ -213,6 +216,7 @@ module SupervisedAgents
     end
 
     def ensure_subagent_worker(agent, created:)
+      ensure_run_running!
       return if @workers.key?(agent[:id]) || @restarting.key?(agent[:id])
 
       # Um subagente existente sem worker vivo é retomado do checkpoint.
@@ -247,6 +251,7 @@ module SupervisedAgents
     end
 
     def request_supervisor_llm
+      ensure_run_running!
       requested_step = @step + 1
       @store.add_event(@run_id, @root[:id], "llm_requested", {
         "role" => "supervisor", "name" => "supervisor",
@@ -254,6 +259,9 @@ module SupervisedAgents
       })
 
       response = LLM.complete(@data["messages"], llm_opts)
+      # Cancelado/pausado durante a chamada em voo: descarta a resposta e sai
+      # sem sobrescrever o estado persistido.
+      ensure_run_running!
       @step += 1
 
       content = response["content"].to_s
@@ -285,6 +293,7 @@ module SupervisedAgents
     end
 
     def checkpoint_root!(status, event: nil)
+      ensure_run_running!
       @root = @store.checkpoint_agent!(
         @root[:id],
         generation: @root[:generation],
@@ -296,6 +305,7 @@ module SupervisedAgents
     end
 
     def finalize_run!(answer)
+      ensure_run_running!
       @stopping = true
       @data["pending"] = []
       @root = @store.complete_run!(
@@ -310,6 +320,7 @@ module SupervisedAgents
     end
 
     def fail_run_permanently!(error)
+      ensure_run_running!
       @stopping = true
       @data["pending"] = []
       root_id = @root[:id]
@@ -329,14 +340,23 @@ module SupervisedAgents
     # ------------------------------------------------------------------
 
     def spawn_subagent_actor(agent)
+      ensure_run_running!
       child = Subagent.new(
         run_id: @run_id,
         agent_id: agent[:id],
-        db_path: @db_path,
+        database: @database,
+        migrate: @auto_migrate,
         on_exit: method(:subagent_exited)
       )
       @workers[agent[:id]] = { actor: child, generation: agent[:generation] }
       child.start
+    end
+
+    # Interrompe o ator (Actor::Stop) se o run deixou de estar "running"
+    # (halted, cancelled ou terminal). Os atores checam isso nos checkpoints.
+    def ensure_run_running!
+      run = @store.get_run(@run_id)
+      stop(:normal) unless run && Store.running_run?(run[:status])
     end
 
     # Callback executado na thread do filho ao terminar (normal ou crash).
@@ -361,7 +381,11 @@ module SupervisedAgents
         return
       end
 
-      return if @stopping || reason == :shutdown || reason == "shutdown"
+      return if @stopping || reason == :shutdown || reason == "shutdown" ||
+                reason == :cancelled || reason == :halted
+
+      run = @store.get_run(@run_id)
+      stop(:normal) unless run && Store.running_run?(run[:status])
 
       reason_text = describe_reason(reason)
       @store.add_event(@run_id, agent_id, "subagent_crashed", {
@@ -402,6 +426,7 @@ module SupervisedAgents
 
     def restart_subagent(agent_id)
       @restarting.delete(agent_id)
+      ensure_run_running!
       existing = @workers[agent_id]
       return if existing && existing[:actor].alive?
 

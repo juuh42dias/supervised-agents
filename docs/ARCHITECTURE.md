@@ -1,6 +1,6 @@
 # Arquitetura e invariantes
 
-Este documento descreve o modelo de atores, o protocolo de durabilidade, a máquina de estados, o schema SQLite e o catálogo de eventos do `supervised-agents`. Para visão geral e uso, veja o [README](../README.md). Para o raciocínio por trás de cada escolha, com diagramas Mermaid e trade-offs, abra o [Caderno de decisões arquiteturais](decisoes-arquiteturais.html).
+Este documento descreve o modelo de atores, o protocolo de durabilidade, a máquina de estados, o schema SQL (SQLite/PostgreSQL) e o catálogo de eventos do `supervised-agents`. Para visão geral e uso, veja o [README](../README.md). Para PostgreSQL, Rails, idempotência, halt/cancel e housekeeping (inspirados no ajdc), veja [POSTGRES_AND_RAILS.md](POSTGRES_AND_RAILS.md). Para o raciocínio por trás de cada escolha, com diagramas Mermaid e trade-offs, abra o [Caderno de decisões arquiteturais](decisoes-arquiteturais.html).
 
 > **Projeto de estudos e provas de conceito (PoC).** O `supervised-agents` existe para estudar e demonstrar Actor Model, GenServer-like, supervisão, durabilidade e tolerância a falhas em Ruby. Não é um runtime de produção; as escolhas abaixo priorizam clareza, experimentação e provas executáveis.
 
@@ -11,7 +11,7 @@ Este documento descreve o modelo de atores, o protocolo de durabilidade, a máqu
 **Objetivo:** um mini orquestrador local, didático e executável, que une:
 
 - **Actor Model / GenServer-like**: agentes como atores com mailbox, estado privado, `call`/`cast`, links lógicos via `on_exit` e supervisão hierárquica;
-- **execução durável**: o que foi consolidado vira transação no SQLite antes de continuar; uma nova instância retoma do último checkpoint;
+- **execução durável**: o que foi consolidado vira transação no banco (SQLite ou PostgreSQL) antes de continuar; uma nova instância retoma do último checkpoint;
 - **tolerância a falhas**: exceções, crashes de ator, crashes do supervisor de topo e sinais Unix (`SIGUSR1`, `SIGUSR2`, `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGKILL`) são tratados com orçamento de reinícios, backoff e retomada de contexto.
 
 **Não-objetivos:** runtime distribuído multi-nó, garantia *exactly-once* de efeitos externos arbitrários, UI web, isolamento de processo SO por ator, consenso ou coordenação entre múltiplos processos escrevendo o mesmo run.
@@ -21,15 +21,17 @@ Este documento descreve o modelo de atores, o protocolo de durabilidade, a máqu
 | Componente | Arquivo | Responsabilidade |
 | --- | --- | --- |
 | `Actor` | `lib/supervised_agents/actor.rb` | Loop de ator: mailbox `Thread::Queue`, `call`/`cast`, `init_actor`, `handle_cast`, `handle_call`, `terminate_actor`, `on_exit`, `interrupt!` |
-| `Runtime` | `lib/supervised_agents/runtime.rb` | API pública: `start_run`, `resume`, `await`, `shutdown`; registro de `RunSupervisor`; supervisão de topo; tradução de sinais; validação/normalização de config |
+| `Runtime` | `lib/supervised_agents/runtime.rb` | API pública: `start_run` (com `idempotency_key`/`on_conflict`), `resume`, `halt`, `cancel`, `await`, `cleanup`, `shutdown`; registro de `RunSupervisor`; supervisão de topo; tradução de sinais; validação/normalização de config |
 | `RunSupervisor` | `lib/supervised_agents/run_supervisor.rb` | Ator por run que supervisiona o `SupervisorAgent`: crash, orçamento do root, backoff, respawn |
 | `SupervisorAgent` | `lib/supervised_agents/supervisor_agent.rb` | Agente LLM supervisor + supervisor de subagentes: loop de planejamento, `delegate`, `finish`, `child_exit`, restart de subagentes, `SIGUSR1` |
 | `Subagent` | `lib/supervised_agents/subagent.rb` | Ator de subagente: loop LLM + `note` + `finish`, checkpoints por passo |
-| `Store` | `lib/supervised_agents/store.rb` | Persistência SQLite: schema, transações, checkpoints atômicos, eventos, consultas |
+| `Store` | `lib/supervised_agents/store.rb`, `store/sqlite_adapter.rb`, `store/postgres_adapter.rb` | Persistência SQLite/PostgreSQL: schema, transações, checkpoints atômicos, eventos, consultas, idempotência, halt/cancel, housekeeping |
+| `Database` / `Configuration` | `lib/supervised_agents/database.rb`, `configuration.rb` | Resolve caminho/URL/hash/banco nomeado do ActiveRecord; configuração global do gem |
+| Rails | `lib/supervised_agents/railtie.rb`, `rails/*`, `lib/generators/supervised_agents/install/*` | Railtie, generator de migration/initializer, models ActiveRecord (`Run`, `Agent`, `Context`, `Event`) e jobs ActiveJob (`RunJob`, `ResumeJob`, `HousekeepingJob`) |
 | `Signals` / `Dispatcher` | `lib/supervised_agents/signals.rb` | Self-pipe de sinais Unix + `Signals::Interrupted` |
 | `LLM` / `Mock` / `OpenAI` | `lib/supervised_agents/llm*.rb` | Contrato de provedor, mock determinístico, cliente OpenAI-compatible com function calling |
 | `Tools` / `Prompts` | `lib/supervised_agents/tools.rb`, `tools/web_search.rb`, `prompts.rb` | Ferramentas de controle, registro de capacidades (`Tools::Capability`/`Registry`), capacidade embutida `web_search`, normalização de nomes e prompts |
-| `CLI` | `lib/supervised_agents/cli.rb` | `demo`, `run`, `resume`, `status`, `inspect`, `version`, `help` |
+| `CLI` | `lib/supervised_agents/cli.rb` | `demo`, `run`, `resume`, `cancel`, `halt`, `cleanup`, `status`, `inspect`, `version`, `help` |
 | `bin/supervised-agents` | `bin/supervised-agents` | Executável de entrada |
 
 ### 2.1 Árvore de supervisão
@@ -62,7 +64,7 @@ sequenceDiagram
     participant RS as RunSupervisor
     participant SA as SupervisorAgent
     participant P as Subagent pesquisador
-    participant DB as SQLite
+    participant DB as Banco
 
     CLI->>DB: create_run! (run, root, contexto inicial, eventos)
     CLI->>RS: start(fresh=true)
@@ -107,7 +109,7 @@ sequenceDiagram
     participant RS as RunSupervisor
     participant SA as SupervisorAgent
     participant P as Subagent (geração 1)
-    participant DB as SQLite
+    participant DB as Banco
 
     alt exceção no subagente
         P-->>SA: on_exit(LLM::Error ou outra exceção)
@@ -150,7 +152,7 @@ sequenceDiagram
     participant RT as Runtime
     participant RS as RunSupervisor
     participant SA as SupervisorAgent (geração 1)
-    participant DB as SQLite
+    participant DB as Banco
 
     Sig->>RT: SIGUSR2
     RT->>RS: cast interrupt_supervisor
@@ -191,7 +193,7 @@ sequenceDiagram
     autonumber
     participant Sig as Signals / Dispatcher
     participant RT as Runtime
-    participant DB as SQLite
+    participant DB as Banco
     participant CLI as CLI
     participant RS as RunSupervisor
     participant SA as SupervisorAgent
@@ -225,7 +227,7 @@ sequenceDiagram
 | Crash do `SupervisorAgent` | run `running`, root `interrupted` | `respawn` (geração +1) | `respawn` (geração +1) | root +1 |
 | Crash do `Subagent` / `SIGUSR1` | run `running`, subagente `interrupted` | não muda | `respawn` (geração +1) | subagente +1 |
 
-`resume` também funciona para runs que já estão `running` no banco (caso do `SIGKILL`). Runs terminais (`completed`/`failed`) são ignorados.
+`resume` também funciona para runs que já estão `running` no banco (caso do `SIGKILL`) e para runs `halted` (pausa explícita via `Runtime#halt`/`CLI halt`). Runs terminais (`completed`/`failed`/`cancelled`) são ignorados.
 
 ## 4. Invariantes de durabilidade
 
@@ -270,9 +272,12 @@ Configurações relevantes (`runs.config` JSON): `max_restarts` (default 3), `ma
 running ── complete_run! ──▶ completed (terminal)
    │
    ├── fail_run! / fail_run_system! / budget root ──▶ failed (terminal)
-   │
+   ├── cancel_run! ──▶ cancelled (terminal)
+   ├── halt_run! ──▶ halted ── reopen_run! (resume) ──▶ running
    └── interrupt_active_runs! ──▶ interrupted ── reopen_run! ──▶ running
 ```
+
+Runs não-terminais (`running`, `interrupted`, `halted`) formam os *live runs*: apenas eles ocupam uma `idempotency_key` (índice único parcial). `halt` e `cancel` são cooperativos: os atores checam o status do run antes/depois da chamada de LLM e em cada checkpoint; um run `halted`/`cancelled` faz o ator encerrar com `:normal` sem gerar `crashed`/restart.
 
 ### Agente (`agents.status`)
 
@@ -285,7 +290,8 @@ pending ── begin_*_attempt(initial) ──▶ running ──▶ waiting (roo
                                           └── fail_* ──────▶ failed (terminal)
 
 running / waiting / pending ── schedule_*_restart! ──▶ interrupted ── begin_*_attempt(respawn) ──▶ running
-interrupt_active_runs! ──▶ interrupted ── begin_*_attempt(respawn) no resume ──▶ running
+interrupt_active_runs! / halt_run! ──▶ interrupted ── begin_*_attempt(respawn) no resume ──▶ running
+qualquer status ativo ── cancel_run! ──▶ cancelled (terminal)
 ```
 
 - Subagentes não usam `waiting`; o root usa `waiting` quando `contexts.data.pending` tem delegate sem resultado.
@@ -313,30 +319,38 @@ self-pipe ──▶ thread "signals" ──▶ Runtime#handle_os_signal(signal)
 
 ### 8.1 Conexões e transações
 
-- `Store.new(path)` abre uma `SQLite3::Database` exclusiva da thread que a criou (`results_as_hash: true`), com `busy_timeout = 10_000`, `journal_mode = WAL`, `synchronous = FULL`, `foreign_keys = ON`.
-- `write_tx` executa `BEGIN IMMEDIATE`, o bloco, `COMMIT`; em `SQLite3::BusyException`, faz rollback e tenta novamente até 4 vezes; em qualquer outra exceção, faz rollback e propaga.
+- `Database.resolve` aceita caminho/URL SQLite, URL PostgreSQL, hash estilo ActiveRecord ou símbolo de banco nomeado; `Store.new(database)` escolhe o adapter (`SQLiteAdapter` ou `PostgresAdapter`). Detalhes em [POSTGRES_AND_RAILS.md](POSTGRES_AND_RAILS.md).
+- **SQLite:** `SQLiteAdapter` abre uma `SQLite3::Database` exclusiva da thread que a criou (`results_as_hash: true`), com `busy_timeout = 10_000`, `journal_mode = WAL`, `synchronous = FULL`, `foreign_keys = ON`. `write_tx` executa `BEGIN IMMEDIATE`, o bloco, `COMMIT`; em `SQLite3::BusyException`, faz rollback e retenta com backoff curto.
+- **PostgreSQL:** `PostgresAdapter` (gem `pg`) abre uma conexão por Store/ator. `write_tx` executa `BEGIN`/`COMMIT` e retenta a transação inteira em `deadlock_detected`/`serialization_failure`; leituras dentro de `write_tx` usam `SELECT ... FOR UPDATE` (`row_lock`). Violações de unicidade viram `Store::Conflict` (usado para tratar corridas de idempotência e `find_or_create_subagent!`).
 - `Runtime`, cada `RunSupervisor`, cada `SupervisorAgent` e cada `Subagent` têm sua própria instância de `Store`. Nenhuma conexão é compartilhada entre threads.
 - `:memory:` é rejeitado explicitamente porque cada ator teria um banco isolado.
+- Em Rails, `SupervisedAgents.config` resolve o banco primário ou um banco separado via `connects_to` (o mesmo usado pelos models ActiveRecord), e `auto_migrate` pode ser desligado para que as migrations sejam a fonte da verdade.
 
 ### 8.2 Schema
 
 ```sql
-CREATE TABLE IF NOT EXISTS runs (
+CREATE TABLE IF NOT EXISTS supervised_agents_runs (
   id TEXT PRIMARY KEY,
   goal TEXT NOT NULL,
   status TEXT NOT NULL,
   result TEXT,
   error TEXT,
   config TEXT NOT NULL DEFAULT '{}',
+  idempotency_key TEXT,
+  halt_reason TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   completed_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_supervised_agents_runs_status ON supervised_agents_runs(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_supervised_agents_runs_idempotency_live
+  ON supervised_agents_runs(idempotency_key)
+  WHERE idempotency_key IS NOT NULL AND status IN ('running', 'interrupted', 'halted');
 
-CREATE TABLE IF NOT EXISTS agents (
+CREATE TABLE IF NOT EXISTS supervised_agents_agents (
   id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-  parent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  run_id TEXT NOT NULL REFERENCES supervised_agents_runs(id) ON DELETE CASCADE,
+  parent_id TEXT REFERENCES supervised_agents_agents(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
   role TEXT NOT NULL,
   task TEXT,
@@ -349,25 +363,25 @@ CREATE TABLE IF NOT EXISTS agents (
   updated_at TEXT NOT NULL,
   UNIQUE(run_id, name)
 );
-CREATE INDEX IF NOT EXISTS idx_agents_run ON agents(run_id);
+CREATE INDEX IF NOT EXISTS idx_supervised_agents_agents_run ON supervised_agents_agents(run_id);
 
-CREATE TABLE IF NOT EXISTS contexts (
-  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS supervised_agents_contexts (
+  agent_id TEXT PRIMARY KEY REFERENCES supervised_agents_agents(id) ON DELETE CASCADE,
   step INTEGER NOT NULL DEFAULT 0,
   generation INTEGER NOT NULL DEFAULT 1,
   data TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS supervised_agents_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, -- BIGSERIAL PRIMARY KEY no PostgreSQL
+  run_id TEXT NOT NULL REFERENCES supervised_agents_runs(id) ON DELETE CASCADE,
   agent_id TEXT,
   type TEXT NOT NULL,
   payload TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_supervised_agents_events_run ON supervised_agents_events(run_id, id);
 ```
 
 `contexts.data` tem o formato:
@@ -400,6 +414,8 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 | `agent_created` | root | Criação do agente supervisor |
 | `run_resumed` | `nil` | `resume` reabre um run |
 | `shutdown_requested` | `nil` | `interrupt_active_runs!` grava o sinal de parada |
+| `run_halted` | `nil` | `halt_run!` pausa o run (payload: `reason`, se houver) |
+| `run_cancelled` | `nil` | `cancel_run!` / `on_conflict: :replace` cancela o run (payload: `reason`, se houver) |
 | `supervisor_spawned` | root | `begin_root_attempt!` (payload: `generation`, `mode`) |
 | `subagent_created` | subagente | `find_or_create_subagent!` cria um novo subagente |
 | `subagent_spawned` | subagente | `begin_agent_attempt!` (payload: `generation`, `mode`, `restart_count`) |
@@ -422,6 +438,8 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 | `run_supervisor_restart_scheduled` | `nil` | Novo `RunSupervisor` agendado pela supervisão de topo |
 | `run_completed` | root | `complete_run!` |
 | `run_failed` | root ou `nil` | `fail_run!`, `fail_run_system!` ou orçamento do root esgotado |
+
+Além desses, o `RunJob`/`ResumeJob`/`HousekeepingJob` não criam eventos próprios: usam `run_created`/`run_resumed`/etc. via Runtime/Store.
 
 Os payloads são JSON; a CLI trunca textos longos apenas na impressão da linha do tempo.
 

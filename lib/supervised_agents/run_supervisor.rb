@@ -11,12 +11,13 @@ module SupervisedAgents
   class RunSupervisor < Actor
     attr_reader :run_id
 
-    def initialize(runtime:, run_id:, fresh:, db_path: nil)
+    def initialize(runtime:, run_id:, fresh:, database: nil, migrate: true, db_path: nil)
       super(name: "run_sup:#{run_id}", on_exit: method(:run_exited))
       @runtime = runtime
       @run_id = run_id
       @fresh = fresh
-      @db_path = db_path || runtime.db_path
+      @database = database || db_path || runtime.database || runtime.db_path
+      @auto_migrate = migrate
       @store = nil
       @config = {}
       @root_id = nil
@@ -33,15 +34,31 @@ module SupervisedAgents
       interrupt!(Actor::Stopped.new(:shutdown)) if alive?
     end
 
+    # Interrupção cooperativa após cancelamento no banco (status "cancelled").
+    def cancel!
+      @shutdown = true
+      agent = @supervisor_agent
+      agent&.interrupt!(Actor::Stopped.new(:cancelled)) if agent&.alive?
+      interrupt!(Actor::Stopped.new(:cancelled)) if alive?
+    end
+
+    # Interrupção cooperativa após pausa no banco (status "halted").
+    def halt!
+      @shutdown = true
+      agent = @supervisor_agent
+      agent&.interrupt!(Actor::Stopped.new(:halted)) if agent&.alive?
+      interrupt!(Actor::Stopped.new(:halted)) if alive?
+    end
+
     private
 
     def init_actor(_args)
-      @store = Store.new(@db_path)
+      @store = Store.new(@database, migrate: @auto_migrate)
       run = @store.get_run(@run_id) or raise Store::Error, "run inexistente: #{@run_id}"
       @config = run[:config]
       root = @store.get_agent_by_name(@run_id, "supervisor") or raise Store::Error, "agente supervisor ausente: #{@run_id}"
       @root_id = root[:id]
-      stop(:normal) if Store.terminal_run?(run[:status])
+      stop(:normal) unless Store.running_run?(run[:status])
 
       spawn_supervisor_agent(fresh: @fresh)
     end
@@ -80,7 +97,8 @@ module SupervisedAgents
     def spawn_supervisor_agent(fresh:)
       agent = SupervisorAgent.new(
         run_id: @run_id,
-        db_path: @db_path,
+        database: @database,
+        migrate: @auto_migrate,
         fresh: fresh,
         on_exit: method(:supervisor_exited)
       )
@@ -107,9 +125,12 @@ module SupervisedAgents
       return if @shutdown
 
       run = @store.get_run(@run_id)
-      stop(:normal) if run.nil? || Store.terminal_run?(run[:status])
+      # Só reinicia se o run continua "running"; halted/cancelled/terminal
+      # encerram o supervisor sem gerar crash nem restart.
+      stop(:normal) unless run && Store.running_run?(run[:status])
 
-      if reason == :normal || reason == :shutdown || reason == "shutdown"
+      if reason == :normal || reason == :shutdown || reason == "shutdown" ||
+         reason == :cancelled || reason == :halted
         stop(:normal)
       end
 
@@ -161,7 +182,7 @@ module SupervisedAgents
       return if @shutdown
 
       run = @store.get_run(@run_id)
-      stop(:normal) if run.nil? || Store.terminal_run?(run[:status])
+      stop(:normal) unless run && Store.running_run?(run[:status])
 
       spawn_supervisor_agent(fresh: false)
     end

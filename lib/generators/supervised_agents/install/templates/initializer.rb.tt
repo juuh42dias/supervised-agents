@@ -1,0 +1,25 @@
+# frozen_string_literal: true
+
+# Configuração do supervised-agents.
+# As migrations são a fonte da verdade do schema; desligue o auto_migrate.
+Rails.application.config.supervised_agents.auto_migrate = false
+<% if options[:database] -%>
+
+# O runtime e os models (SupervisedAgents::Run etc.) usam o banco "<%= options[:database] %>"
+# declarado em config/database.yml (SQLite ou PostgreSQL).
+Rails.application.config.supervised_agents.connects_to = { database: { writing: :<%= options[:database] %> } }
+<% else -%>
+
+# Por padrão usa o banco primário do Rails. Para um banco separado:
+# Rails.application.config.supervised_agents.connects_to = { database: { writing: :agents } }
+#
+# Ou aponte explicitamente para um caminho/URL:
+# Rails.application.config.supervised_agents.database = ENV.fetch("SUPERVISED_AGENTS_DATABASE_URL")
+<% end -%>
+
+# Configuração padrão dos runs criados via SupervisedAgents.runtime/RunJob
+# (provider, model, max_restarts, capabilities, ...):
+# Rails.application.config.supervised_agents.default_config = { "provider" => "mock" }
+#
+# Retenção de runs terminais para SupervisedAgents.clean_up/HousekeepingJob:
+# Rails.application.config.supervised_agents.keep_terminal_runs_for = 14.days

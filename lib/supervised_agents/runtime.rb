@@ -16,11 +16,24 @@ module SupervisedAgents
   #                 ├── Subagent (Actor)   <- "pesquisador"
   #                 └── Subagent (Actor)   <- "redator"
   #
-  # O Runtime abre sua própria conexão SQLite; cada ator abre a sua.
+  # O Runtime abre sua própria conexão (SQLite ou PostgreSQL); cada ator abre
+  # a sua.
   class Runtime
     class Error < StandardError; end
     class TimeoutError < Error; end
 
+    # Lançada por start_run(on_conflict: :reject) quando já existe um run não
+    # terminal com a mesma idempotency_key. O run existente fica em #run.
+    class RunAlreadyExists < Error
+      attr_reader :run
+
+      def initialize(run)
+        @run = run
+        super("já existe run ativo com idempotency_key=#{run[:idempotency_key].inspect} (run #{run[:id]}, status=#{run[:status]})")
+      end
+    end
+
+    ON_CONFLICT_POLICIES = %i[skip reject replace].freeze
     NUMERIC_KEYS = %w[latency_ms max_restarts max_steps base_backoff_ms max_backoff_ms llm_timeout_ms].freeze
 
     DEFAULT_CONFIG = {
@@ -37,17 +50,28 @@ module SupervisedAgents
       "capabilities" => [].freeze
     }.freeze
 
-    attr_reader :db_path
+    attr_reader :database, :db_path
 
-    def initialize(db_path:, config: {})
-      @db_path = File.expand_path(db_path.to_s)
+    # Aceita db_path: (compatível com o nome antigo) ou database:, ambos
+    # podendo ser caminho SQLite, URL PostgreSQL, hash ou símbolo do ActiveRecord.
+    # Sem argumento, usa SupervisedAgents.default_database (config do gem/Rails
+    # ou variáveis SUPERVISED_AGENTS_DATABASE_URL / SUPERVISED_AGENTS_DB).
+    def initialize(db_path: nil, database: nil, config: {})
+      raw_database = database || db_path || SupervisedAgents.default_database
+      raise Error, "informe o banco de dados: caminho SQLite ou URL PostgreSQL" if raw_database.nil?
+
+      @database = Database.resolve(raw_database)
+      @db_path = @database.sqlite? ? @database.path : @database.to_s
+      @auto_migrate = SupervisedAgents.config.auto_migrate
       @default_config = normalize_config(config, base: DEFAULT_CONFIG)
-      @store = Store.new(@db_path)
+      @store = Store.new(@database, migrate: @auto_migrate)
       @mutex = Mutex.new
       @runs = {}
       @top_restarts = Hash.new(0)
       @shutdown_signal = nil
       @stopped = false
+    rescue Database::Error => e
+      raise Error, e.message
     end
 
     def default_config
@@ -55,23 +79,52 @@ module SupervisedAgents
     end
 
     # Cria um run e faz spawn do supervisor. Retorna o run_id.
-    def start_run(goal, config: {})
+    #
+    # idempotency_key + on_conflict (inspirado no unique_by do ajdc):
+    # - :skip (default) — se existe run não-terminal com a mesma chave, retorna
+    #   o id desse run sem criar/spawnar outro;
+    # - :reject — levanta Runtime::RunAlreadyExists (com #run);
+    # - :replace — cancela o run existente e cria um novo com a mesma chave.
+    def start_run(goal, config: {}, idempotency_key: nil, on_conflict: :skip)
       raise ArgumentError, "goal não pode ser vazio" if goal.nil? || goal.to_s.strip.empty?
+
+      policy = normalize_on_conflict(on_conflict)
+      key = normalize_idempotency_key(idempotency_key)
+      if key.nil? && policy != :skip
+        raise ArgumentError, "on_conflict=#{policy.inspect} exige idempotency_key"
+      end
 
       effective = normalize_config(config, base: @default_config)
       effective["session_id"] ||= "ses_#{SecureRandom.hex(12)}"
       validate_provider!(effective)
 
-      run = @store.create_run!(
-        goal: goal.to_s,
-        config: effective,
-        system_prompt: Prompts.supervisor_system(capabilities: effective["capabilities"]),
-        user_prompt: Prompts.supervisor_user(goal.to_s)
-      )
-      run_id = run[:id]
-      @mutex.synchronize { @top_restarts.delete(run_id) }
-      start_run_actor(run_id, fresh: true)
+      run_id, created = create_run_with_policy(goal.to_s, effective, key, policy)
+      if created
+        @mutex.synchronize { @top_restarts.delete(run_id) }
+        start_run_actor(run_id, fresh: true)
+      end
       run_id
+    end
+
+    # Pausa um run (status "halted", retomável via resume). Os atores locais
+    # são interrompidos e os de outros processos param no próximo checkpoint.
+    def halt(run_id, reason: nil)
+      run = @store.halt_run!(run_id, reason: reason)
+      stop_local_run(run_id, :halted)
+      run
+    end
+
+    # Cancela um run (status "cancelled", terminal). Os atores locais são
+    # interrompidos e os de outros processos param no próximo checkpoint.
+    def cancel(run_id, reason: nil)
+      run = @store.cancel_run!(run_id, reason: reason)
+      stop_local_run(run_id, :cancelled)
+      run
+    end
+
+    # Remove runs terminais mais antigos que older_than (segundos ou Time).
+    def cleanup(older_than:)
+      @store.cleanup_terminal_runs!(older_than: older_than)
     end
 
     # Retoma um run específico ou todos os runs ativos/interrompidos no banco.
@@ -79,7 +132,7 @@ module SupervisedAgents
     def resume(run_id = nil)
       ids = if run_id
               run = @store.get_run(run_id)
-              run && !Store.terminal_run?(run[:status]) ? [run_id] : []
+              run && Store.live_run?(run[:status]) ? [run_id] : []
             else
               @store.list_pending_run_ids
             end
@@ -87,7 +140,7 @@ module SupervisedAgents
       started = []
       ids.each do |id|
         run = @store.get_run(id)
-        next if run.nil? || Store.terminal_run?(run[:status])
+        next if run.nil? || !Store.live_run?(run[:status])
         next if active_run?(id)
 
         @store.reopen_run!(id, event: { "type" => "run_resumed", "payload" => { "run_id" => id } })
@@ -104,6 +157,8 @@ module SupervisedAgents
         raise Error, "run inexistente: #{run_id}" if run.nil?
         return run if Store.terminal_run?(run[:status])
         return run if shutdown_requested?
+        # halted/interrupted: o run parou de avançar; não adianta aguardar.
+        return run unless Store.running_run?(run[:status])
 
         if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
           raise TimeoutError, "timeout (#{timeout}s) aguardando o run #{run_id} (status=#{run[:status]})"
@@ -189,11 +244,11 @@ module SupervisedAgents
     def graceful_shutdown!(signal = "SIGTERM")
       return if shutdown_requested?
 
-      Store.open(@db_path) { |store| store.interrupt_active_runs!(signal) }
+      Store.open(@database, migrate: @auto_migrate) { |store| store.interrupt_active_runs!(signal) }
       @mutex.synchronize { @shutdown_signal ||= signal }
     end
 
-    # Encerra todos os atores locais e fecha a conexão SQLite do Runtime.
+    # Encerra todos os atores locais e fecha a conexão de banco do Runtime.
     def shutdown
       supervisors = @mutex.synchronize do
         @stopped = true
@@ -215,7 +270,7 @@ module SupervisedAgents
       @mutex.synchronize { @runs.clear }
       @store.close
       nil
-    rescue SQLite3::Exception
+    rescue Store::Error
       nil
     end
 
@@ -236,9 +291,9 @@ module SupervisedAgents
         attempt = @top_restarts[run_id]
       end
 
-      Store.open(@db_path) do |store|
+      Store.open(@database, migrate: @auto_migrate) do |store|
         run = store.get_run(run_id)
-        if run.nil? || Store.terminal_run?(run[:status])
+        unless run && Store.running_run?(run[:status])
           @mutex.synchronize { @top_restarts.delete(run_id) }
           next
         end
@@ -267,6 +322,79 @@ module SupervisedAgents
 
     private
 
+    def create_run_with_policy(goal, config, key, policy)
+      attempts = 0
+      loop do
+        attempts += 1
+        existing = key && @store.find_live_run_by_key(key)
+        if existing
+          case policy
+          when :skip
+            return [existing[:id], false]
+          when :reject
+            raise RunAlreadyExists.new(existing)
+          when :replace
+            begin
+              @store.cancel_run!(existing[:id], reason: "substituído por novo run com idempotency_key=#{key}")
+            rescue Store::NotCancellable
+              # o run terminou entre a busca e o cancelamento: a chave está livre
+            end
+            stop_local_run(existing[:id], :cancelled)
+          end
+        end
+
+        begin
+          run = @store.create_run!(
+            goal: goal,
+            config: config,
+            system_prompt: Prompts.supervisor_system(capabilities: config["capabilities"]),
+            user_prompt: Prompts.supervisor_user(goal),
+            idempotency_key: key
+          )
+          return [run[:id], true]
+        rescue Store::Conflict
+          # Corrida entre processos: outro run live com a mesma chave foi
+          # inserido primeiro. Reavalia a política (até 3 tentativas).
+          raise if key.nil? || attempts >= 3
+        end
+      end
+    end
+
+    def normalize_on_conflict(value)
+      policy = value.to_sym
+      unless ON_CONFLICT_POLICIES.include?(policy)
+        raise ArgumentError,
+              "on_conflict inválido: #{value.inspect} (use: #{ON_CONFLICT_POLICIES.join(", ")})"
+      end
+      policy
+    rescue NoMethodError
+      raise ArgumentError, "on_conflict inválido: #{value.inspect}"
+    end
+
+    def normalize_idempotency_key(key)
+      return nil if key.nil?
+
+      value = key.to_s.strip
+      value.empty? ? nil : value
+    end
+
+    def stop_local_run(run_id, reason)
+      supervisor = @mutex.synchronize { @runs[run_id] }
+      return unless supervisor
+
+      case reason
+      when :cancelled
+        supervisor.cancel! if supervisor.respond_to?(:cancel!)
+      when :halted
+        supervisor.halt! if supervisor.respond_to?(:halt!)
+      end
+      # Espera os atores locais encerrarem para que resume/await logo em
+      # seguida não encontre o supervisor antigo ainda vivo.
+      supervisor.join(3.0) if supervisor.respond_to?(:join)
+    rescue StandardError
+      nil
+    end
+
     def start_run_actor(run_id, fresh:)
       supervisor = nil
       @mutex.synchronize do
@@ -275,7 +403,10 @@ module SupervisedAgents
         existing = @runs[run_id]
         return false if existing&.alive?
 
-        supervisor = RunSupervisor.new(runtime: self, run_id: run_id, fresh: fresh)
+        supervisor = RunSupervisor.new(
+          runtime: self, run_id: run_id, fresh: fresh,
+          database: @database, migrate: @auto_migrate
+        )
         @runs[run_id] = supervisor
       end
       supervisor.start
@@ -295,15 +426,18 @@ module SupervisedAgents
     end
 
     def restart_run_after_crash(run_id)
-      run = Store.open(@db_path) { |store| store.get_run(run_id) }
-      return if run.nil? || Store.terminal_run?(run[:status])
+      run = Store.open(@database, migrate: @auto_migrate) { |store| store.get_run(run_id) }
+      return if run.nil? || !Store.running_run?(run[:status])
 
       supervisor = nil
       @mutex.synchronize do
         return if @stopped || @shutdown_signal
         return if @runs[run_id]&.alive?
 
-        supervisor = RunSupervisor.new(runtime: self, run_id: run_id, fresh: false)
+        supervisor = RunSupervisor.new(
+          runtime: self, run_id: run_id, fresh: false,
+          database: @database, migrate: @auto_migrate
+        )
         @runs[run_id] = supervisor
       end
       supervisor&.start

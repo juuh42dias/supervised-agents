@@ -21,18 +21,35 @@ module TestHelpers
     "max_backoff_ms" => 40
   }.freeze
 
+  # Quando SUPERVISED_AGENTS_TEST_DATABASE_URL está definido, a suíte inteira
+  # roda contra PostgreSQL (resetando as tabelas antes de cada teste).
+  def postgres_test_url
+    url = ENV["SUPERVISED_AGENTS_TEST_DATABASE_URL"].to_s.strip
+    url.empty? ? nil : url
+  end
+
+  def postgres_test_mode?
+    !postgres_test_url.nil?
+  end
+
   def setup
-    @tmp_root = Dir.mktmpdir("supervised-agents-test-")
-    @db_path = File.join(@tmp_root, "state.db")
     @runtimes = []
+    if postgres_test_mode?
+      @db_path = postgres_test_url
+      SupervisedAgents::Store.open(@db_path).reset!
+    else
+      @tmp_root = Dir.mktmpdir("supervised-agents-test-")
+      @db_path = File.join(@tmp_root, "state.db")
+    end
   end
 
   def teardown
-    @runtimes.reverse_each do |runtime|
+    (@runtimes || []).reverse_each do |runtime|
       runtime.shutdown
     rescue StandardError
       nil
     end
+    SupervisedAgents::Store.open(@db_path).reset! if postgres_test_mode? && @db_path
     FileUtils.remove_entry(@tmp_root) if @tmp_root && Dir.exist?(@tmp_root)
   end
 

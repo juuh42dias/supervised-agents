@@ -193,6 +193,137 @@ class RuntimeTest < Minitest::Test
     end
   end
 
+  def test_idempotency_key_skip_reject_e_reutilizacao_apos_termino
+    runtime = new_runtime("scenario" => "slow", "latency_ms" => 140)
+    id1 = runtime.start_run("Run idempotente", idempotency_key: "chave-1")
+
+    # :skip (default) devolve o run ativo existente e não cria outro
+    assert_equal id1, runtime.start_run("Outro objetivo", idempotency_key: "chave-1")
+    runs_count = SupervisedAgents::Store.open(@db_path, migrate: false) { |s| s.list_runs.length }
+    assert_equal 1, runs_count
+
+    # :reject levanta RunAlreadyExists com o run existente
+    error = assert_raises(SupervisedAgents::Runtime::RunAlreadyExists) do
+      runtime.start_run("Outro objetivo", idempotency_key: "chave-1", on_conflict: :reject)
+    end
+    assert_equal id1, error.run[:id]
+
+    assert_raises(ArgumentError) { runtime.start_run("x", idempotency_key: "k", on_conflict: :invalido) }
+    assert_raises(ArgumentError) { runtime.start_run("x", on_conflict: :reject) }
+
+    run = runtime.await(id1, timeout: 10)
+    assert_equal "completed", run[:status], run[:error]
+
+    # Depois de terminal, a mesma chave pode ser usada por um novo run
+    id2 = runtime.start_run("Depois de concluído", idempotency_key: "chave-1", on_conflict: :reject)
+    refute_equal id1, id2
+    run2 = runtime.await(id2, timeout: 10)
+    assert_equal "completed", run2[:status], run2[:error]
+  end
+
+  def test_on_conflict_replace_cancela_run_ativo_e_inicia_outro
+    runtime = new_runtime("scenario" => "slow", "latency_ms" => 120, "base_backoff_ms" => 10, "max_backoff_ms" => 30)
+    old_id = runtime.start_run("Primeiro run", idempotency_key: "chave-replace")
+    wait_for_event(type: "llm_requested", run_id: old_id, agent_name: "pesquisador",
+                   payload: { "step" => 1, "generation" => 1 }, timeout: 8)
+
+    new_id = runtime.start_run("Segundo run", idempotency_key: "chave-replace", on_conflict: :replace)
+    refute_equal old_id, new_id
+
+    old_run = runtime.await(old_id, timeout: 5)
+    assert_equal "cancelled", old_run[:status]
+    wait_until(timeout: 6, message: "ator antigo encerrar após replace") { !runtime.active_run?(old_id) }
+
+    old_snapshot = store_snapshot(old_id)
+    assert_equal "cancelled", old_snapshot[:run][:status]
+    assert_includes old_snapshot[:events].map { |e| e[:type] }, "run_cancelled"
+    assert_equal "run_cancelled", old_snapshot[:events].last[:type]
+    assert_empty events_of(old_snapshot, "subagent_crashed")
+    assert_empty events_of(old_snapshot, "supervisor_crashed")
+    assert_empty events_of(old_snapshot, "run_failed")
+    assert_empty events_of(old_snapshot, "run_completed")
+    old_snapshot[:agents].each { |agent| assert_equal "cancelled", agent[:status], agent[:name] }
+
+    new_run = runtime.await(new_id, timeout: 10)
+    assert_equal "completed", new_run[:status], new_run[:error]
+    assert_includes new_run[:result], "Relatório do pesquisador"
+  end
+
+  def test_halt_resume_e_cancel_cooperativo
+    runtime = new_runtime("scenario" => "slow", "latency_ms" => 120, "base_backoff_ms" => 10, "max_backoff_ms" => 30)
+    id = runtime.start_run("Pausar e retomar", idempotency_key: "chave-halt")
+    wait_for_event(type: "llm_requested", run_id: id, agent_name: "pesquisador",
+                   payload: { "step" => 2, "generation" => 1 }, timeout: 8)
+
+    halted = runtime.halt(id, reason: "revisão humana")
+    assert_equal "halted", halted[:status]
+    assert_equal "revisão humana", halted[:halt_reason]
+
+    run = runtime.await(id, timeout: 5)
+    assert_equal "halted", run[:status]
+    wait_until(timeout: 6, message: "atores param após halt") { !runtime.active_run?(id) }
+
+    snap = store_snapshot(id)
+    assert_equal "interrupted", snap[:agents].find { |a| a[:name] == "pesquisador" }[:status]
+    assert_includes snap[:events].map { |e| e[:type] }, "run_halted"
+    assert_empty events_of(snap, "subagent_crashed")
+    assert_empty events_of(snap, "supervisor_crashed")
+    assert_empty events_of(snap, "run_failed")
+
+    # :skip com a mesma chave de um run halted devolve o id existente e NÃO
+    # faz spawn/resume local nenhum.
+    assert_equal id, runtime.start_run("Outro objetivo", idempotency_key: "chave-halt")
+    assert_equal "halted", store_run(id)[:status]
+    refute runtime.active_run?(id)
+    assert_equal 0, events_of(store_snapshot(id), "run_resumed").length
+
+    # não há mais nada para retomar além deste run, e ele continua pendente
+    assert_includes runtime.resume(id), id
+
+    resumed_run = runtime.await(id, timeout: 10)
+    assert_equal "completed", resumed_run[:status], resumed_run[:error]
+    assert_includes resumed_run[:result], "nota preservada"
+    assert_includes resumed_run[:result], "geração 2"
+
+    final = store_snapshot(id)
+    assert_nil final[:run][:halt_reason]
+    assert_equal 1, events_of(final, "run_halted").length
+    assert_equal 1, events_of(final, "run_resumed").length
+    assert_equal 1, events_of(final, "tool_executed", agent_name: "pesquisador").length
+    assert_equal "completed", final[:agents].find { |a| a[:name] == "supervisor" }[:status]
+
+    # Cancelamento cooperativo disparado "de fora" (outro processo/Store),
+    # sem interrupção local dos atores.
+    id2 = runtime.start_run("Cancelar de fora")
+    wait_for_event(type: "llm_requested", run_id: id2, agent_name: "pesquisador",
+                   payload: { "step" => 1, "generation" => 1 }, timeout: 8)
+    SupervisedAgents::Store.open(@db_path, migrate: false) do |store|
+      store.cancel_run!(id2, reason: "outro processo")
+    end
+
+    cancelled = runtime.await(id2, timeout: 5)
+    assert_equal "cancelled", cancelled[:status]
+    wait_until(timeout: 6, message: "atores param após cancel externo") { !runtime.active_run?(id2) }
+
+    snap2 = store_snapshot(id2)
+    assert_equal "cancelled", snap2[:run][:status]
+    assert_includes snap2[:events].map { |e| e[:type] }, "run_cancelled"
+    assert_empty events_of(snap2, "run_completed")
+    assert_empty events_of(snap2, "run_failed")
+    assert_empty events_of(snap2, "subagent_crashed")
+    assert_empty runtime.resume(id2)
+
+    # runtime.cancel interrompe atores locais e é terminal
+    id3 = runtime.start_run("Cancelar pelo runtime")
+    wait_for_event(type: "llm_requested", run_id: id3, agent_name: "supervisor",
+                   payload: { "step" => 1, "generation" => 1 }, timeout: 8)
+    cancelled3 = runtime.cancel(id3, reason: "cancelado pelo runtime")
+    assert_equal "cancelled", cancelled3[:status]
+    assert_equal "cancelled", runtime.await(id3, timeout: 5)[:status]
+    wait_until(timeout: 6, message: "atores param após cancel local") { !runtime.active_run?(id3) }
+    assert_equal 1, events_of(store_snapshot(id3), "run_cancelled").length
+  end
+
   def test_configuracao_padrao_do_runtime_e_mesclada_sem_mutar_a_base
     base = { "provider" => "mock", "scenario" => "fast", "max_restarts" => 1 }
     runtime = SupervisedAgents::Runtime.new(db_path: @db_path, config: base)

@@ -11,12 +11,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby: ["4.0"]
+        include:
+          - db: sqlite
+            database_url: ""
+          - db: postgres
+            database_url: postgresql://postgres:postgres@localhost:5432/supervised_agents_test
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: supervised_agents_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SUPERVISED_AGENTS_TEST_DATABASE_URL: ${{ matrix.database_url }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install PostgreSQL headers
+        if: matrix.db == 'postgres'
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: ${{ matrix.ruby }}
+          ruby-version: "4.0"
           bundler-cache: true
-      - name: Run test suite (unit + OpenAI-compatible stub + real Unix signals)
+      - name: Run test suite (SQLite + Rails + Unix signals)
+        if: matrix.db == 'sqlite'
+        run: bundle exec rake test
+      - name: Run test suite (PostgreSQL + Rails + Unix signals)
+        if: matrix.db == 'postgres'
         run: bundle exec rake test

@@ -11,7 +11,7 @@ module SupervisedAgents
 
         Responsabilidades:
         - Planejar e delegar partes independentes do objetivo a subagentes usando `delegate(name, task)`.
-        - Acompanhar os subagentes; se um deles falhar, o runtime o reinicia a partir do último checkpoint em SQLite.
+        - Acompanhar os subagentes; se um deles falhar, o runtime o reinicia a partir do último checkpoint persistido no banco de dados.
         - Consolidar os resultados recebidos e encerrar com `finish(answer)`.
 
         Regras:

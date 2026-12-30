@@ -108,16 +108,18 @@ class CLITest < Minitest::Test
   def test_demo_com_db_persistente_e_comandos_de_erro
     code, out, err = run_cli("demo", "--db", @db_path, "--latency-ms", "0")
     assert_equal 0, code, err
-    assert File.exist?(@db_path)
-    assert_includes out, "Banco preservado em: #{@db_path}"
+    assert File.exist?(@db_path) unless postgres_test_mode?
+    assert_includes out, "Banco preservado em: #{SupervisedAgents::Database.resolve(@db_path)}"
 
     code, out, err = run_cli("status", "--db", @db_path)
     assert_equal 0, code, err
     assert_includes out, "completed"
 
-    code, out, err = run_cli("status", "--db", File.join(@tmp_root, "nao_existe.db"))
+    missing_root = postgres_test_mode? ? Dir.mktmpdir("supervised-agents-missing-") : @tmp_root
+    code, out, err = run_cli("status", "--db", File.join(missing_root, "nao_existe.db"))
     assert_equal 1, code
     assert_includes err, "banco SQLite não encontrado"
+    FileUtils.remove_entry(missing_root) if postgres_test_mode?
 
     code, out, err = run_cli("run", "--db", @db_path)
     assert_equal 1, code
@@ -147,5 +149,78 @@ class CLITest < Minitest::Test
     code, out, err = run_cli("help")
     assert_equal 0, code
     assert_includes out, "Sinais Unix"
+  end
+
+  def test_cli_halt_cancel_cleanup_idempotencia_e_url_sqlite
+    # --db aceita URL sqlite://
+    Dir.mktmpdir("sa-cli-url-") do |dir|
+      url_path = File.join(dir, "via_url.db")
+      code, out, err = run_cli("run", "Run via URL", "--db", "sqlite://#{url_path}", "--scenario", "fast",
+                               "--latency-ms", "0", "--json")
+      assert_equal 0, code, err
+      assert_equal "completed", JSON.parse(out)["run"]["status"]
+      assert File.exist?(url_path)
+    end
+
+    # idempotency key via CLI: após concluir, a chave pode ser reutilizada com reject
+    code, out, err = run_cli("run", "Idempotente CLI", "--db", @db_path, "--scenario", "fast",
+                             "--latency-ms", "0", "--idempotency-key", "k-cli", "--json")
+    assert_equal 0, code, err
+    first_id = JSON.parse(out)["run"]["id"]
+    code, out, err = run_cli("run", "Idempotente CLI 2", "--db", @db_path, "--scenario", "fast",
+                             "--latency-ms", "0", "--key", "k-cli", "--on-conflict", "reject", "--json")
+    assert_equal 0, code, err
+    second_id = JSON.parse(out)["run"]["id"]
+    refute_equal first_id, second_id
+
+    code, _out, err = run_cli("run", "x", "--db", @db_path, "--on-conflict", "reject")
+    assert_equal 1, code
+    assert_includes err, "exige idempotency_key"
+
+    code, _out, _err = run_cli("run", "x", "--db", @db_path, "--on-conflict", "invalido")
+    assert_equal 1, code
+
+    # run criado direto no Store (sem atores) para exercitar halt/cancel/cleanup
+    run_id = SupervisedAgents::Store.open(@db_path) do |store|
+      store.create_run!(goal: "run para pausar via CLI", config: { "provider" => "mock" },
+                        system_prompt: "s", user_prompt: "u")[:id]
+    end
+
+    code, out, err = run_cli("halt", run_id, "--db", @db_path, "--reason", "revisão")
+    assert_equal 0, code, err
+    assert_includes out, "pausado"
+    snap = store_snapshot(run_id)
+    assert_equal "halted", snap[:run][:status]
+    assert_equal "revisão", snap[:run][:halt_reason]
+
+    # halt é idempotente
+    code, out, err = run_cli("halt", run_id, "--db", @db_path)
+    assert_equal 0, code, err
+    assert_includes out, "pausado"
+
+    code, out, err = run_cli("cancel", run_id, "--db", @db_path, "--reason", "não precisa mais")
+    assert_equal 0, code, err
+    assert_includes out, "cancelado"
+    snap = store_snapshot(run_id)
+    assert_equal "cancelled", snap[:run][:status]
+    assert_equal "run_cancelled", snap[:events].last[:type]
+
+    code, _out, err = run_cli("halt", run_id, "--db", @db_path)
+    assert_equal 1, code
+    assert_includes err, "estado terminal"
+    code, _out, err = run_cli("cancel", run_id, "--db", @db_path)
+    assert_equal 1, code
+    assert_includes err, "estado terminal"
+
+    terminal_count = SupervisedAgents::Store.open(@db_path, migrate: false) do |store|
+      store.list_runs.count { |run| SupervisedAgents::Store.terminal_run?(run[:status]) }
+    end
+    code, out, err = run_cli("cleanup", "--db", @db_path, "--older-than-days", "0", "--json")
+    assert_equal 0, code, err
+    payload = JSON.parse(out)
+    assert_equal terminal_count, payload["deleted"]
+    assert_equal 0.0, payload["older_than_days"]
+    assert_nil store_snapshot(run_id)
+    assert_equal 0, SupervisedAgents::Store.open(@db_path, migrate: false) { |s| s.list_runs.length }
   end
 end

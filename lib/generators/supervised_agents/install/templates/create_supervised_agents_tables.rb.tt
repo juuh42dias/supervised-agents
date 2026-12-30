@@ -1,0 +1,64 @@
+# frozen_string_literal: true
+
+# Tabelas do supervised-agents: runs, agentes, contextos (mensagens/pendências) e eventos.
+# O schema é compatível com o DDL criado pelo Store (SQLite e PostgreSQL).
+class CreateSupervisedAgentsTables < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def change
+    create_table :supervised_agents_runs, id: :string, if_not_exists: true do |t|
+      t.text :goal, null: false
+      t.string :status, null: false
+      t.text :result
+      t.text :error
+      t.text :config, null: false, default: "{}"
+      t.string :idempotency_key
+      t.text :halt_reason
+      t.string :created_at, null: false
+      t.string :updated_at, null: false
+      t.string :completed_at
+
+      t.index :status, name: "idx_supervised_agents_runs_status"
+      t.index :idempotency_key, unique: true, name: "idx_supervised_agents_runs_idempotency_live",
+                                where: "idempotency_key IS NOT NULL AND status IN ('running', 'interrupted', 'halted')"
+    end
+
+    create_table :supervised_agents_agents, id: :string, if_not_exists: true do |t|
+      t.references :run, type: :string, null: false, index: false,
+                         foreign_key: { to_table: :supervised_agents_runs, on_delete: :cascade }
+      t.references :parent, type: :string,
+                            foreign_key: { to_table: :supervised_agents_agents, on_delete: :nullify }
+      t.string :name, null: false
+      t.string :role, null: false
+      t.text :task
+      t.string :status, null: false
+      t.text :result
+      t.text :error
+      t.integer :generation, null: false, default: 1
+      t.integer :restart_count, null: false, default: 0
+      t.string :created_at, null: false
+      t.string :updated_at, null: false
+
+      t.index [:run_id, :name], unique: true, name: "idx_supervised_agents_agents_run_name"
+      t.index :run_id, name: "idx_supervised_agents_agents_run"
+    end
+
+    create_table :supervised_agents_contexts, id: false, if_not_exists: true do |t|
+      t.string :agent_id, null: false, primary_key: true
+      t.integer :step, null: false, default: 0
+      t.integer :generation, null: false, default: 1
+      t.text :data, null: false
+      t.string :updated_at, null: false
+      t.foreign_key :supervised_agents_agents, column: :agent_id, primary_key: :id, on_delete: :cascade
+    end
+
+    create_table :supervised_agents_events, if_not_exists: true do |t|
+      t.references :run, type: :string, null: false, index: false,
+                         foreign_key: { to_table: :supervised_agents_runs, on_delete: :cascade }
+      t.string :agent_id
+      t.string :type, null: false
+      t.text :payload, null: false, default: "{}"
+      t.string :created_at, null: false
+
+      t.index [:run_id, :id], name: "idx_supervised_agents_events_run"
+    end
+  end
+end

@@ -44,6 +44,7 @@ class StoreTest < Minitest::Test
   end
 
   def test_sqlite_usa_wal_e_foreign_keys
+    skip "comportamento específico do SQLite" if postgres_test_mode?
     open_store { |store| create_basic_run(store) }
     db = SQLite3::Database.new(@db_path)
     begin
@@ -259,6 +260,90 @@ class StoreTest < Minitest::Test
       store.reset!
       assert_empty store.list_runs
       assert_empty store.events(active[:id])
+    end
+  end
+
+  def test_idempotency_key_unica_entre_runs_nao_terminais_e_liberada_apos_termino
+    open_store do |store|
+      run = store.create_run!(goal: "g", config: {}, system_prompt: "s", user_prompt: "u", idempotency_key: "k-1")
+      assert_equal "k-1", run[:idempotency_key]
+      assert_equal run[:id], store.find_live_run_by_key("k-1")[:id]
+      assert_nil store.find_live_run_by_key("outra")
+      assert_nil store.find_live_run_by_key("  ")
+
+      assert_raises(SupervisedAgents::Store::Conflict) do
+        store.create_run!(goal: "g2", config: {}, system_prompt: "s", user_prompt: "u", idempotency_key: "k-1")
+      end
+
+      store.cancel_run!(run[:id], reason: "teste")
+      assert_nil store.find_live_run_by_key("k-1")
+
+      run2 = store.create_run!(goal: "g3", config: {}, system_prompt: "s", user_prompt: "u", idempotency_key: "k-1")
+      refute_equal run[:id], run2[:id]
+      assert_equal run2[:id], store.find_live_run_by_key("k-1")[:id]
+    end
+  end
+
+  def test_halt_cancel_e_cleanup_de_runs_terminal
+    open_store do |store|
+      run = create_basic_run(store, goal: "run que será pausado")
+      root = store.get_agent_by_name(run[:id], "supervisor")
+      root = store.begin_root_attempt!(root[:id], mode: "initial")
+      sub, = store.find_or_create_subagent!(
+        run_id: run[:id], parent_id: root[:id], name: "pesquisador", task: "t",
+        system_prompt: "s", user_prompt: "u"
+      )
+      sub = store.begin_agent_attempt!(sub[:id], mode: "initial")
+
+      halted = store.halt_run!(run[:id], reason: "revisão humana")
+      assert_equal "halted", halted[:status]
+      assert_equal "revisão humana", halted[:halt_reason]
+      assert_equal "interrupted", store.get_agent(root[:id])[:status]
+      assert_equal "interrupted", store.get_agent(sub[:id])[:status]
+      assert_equal "run_halted", store.events(run[:id]).last[:type]
+      assert_equal({ "reason" => "revisão humana" }, store.events(run[:id]).last[:payload])
+      assert_includes store.list_pending_run_ids, run[:id]
+
+      again = store.halt_run!(run[:id], reason: "outro motivo")
+      assert_equal "revisão humana", again[:halt_reason]
+      assert_equal 1, store.events(run[:id]).count { |e| e[:type] == "run_halted" }
+
+      reopened = store.reopen_run!(run[:id], event: { "type" => "run_resumed", "payload" => {} })
+      assert_equal "running", reopened[:status]
+      assert_nil reopened[:halt_reason]
+      assert_equal "run_resumed", store.events(run[:id]).last[:type]
+
+      cancelled = store.cancel_run!(run[:id], reason: "não precisa mais")
+      assert_equal "cancelled", cancelled[:status]
+      refute_nil cancelled[:completed_at]
+      assert_equal "cancelled", store.get_agent(root[:id])[:status]
+      assert_equal "cancelled", store.get_agent(sub[:id])[:status]
+      cancelled_event = store.events(run[:id]).last
+      assert_equal "run_cancelled", cancelled_event[:type]
+      assert_equal({ "reason" => "não precisa mais" }, cancelled_event[:payload])
+      refute_includes store.list_pending_run_ids, run[:id]
+      assert_raises(SupervisedAgents::Store::NotCancellable) { store.cancel_run!(run[:id]) }
+      assert_raises(SupervisedAgents::Store::NotHaltable) { store.halt_run!(run[:id]) }
+
+      # outro run terminal (completed) e um run ativo que deve permanecer
+      other = create_basic_run(store, goal: "run concluído")
+      other_root = store.get_agent_by_name(other[:id], "supervisor")
+      store.begin_root_attempt!(other_root[:id], mode: "initial")
+      store.complete_run!(
+        run_id: other[:id], root_agent_id: other_root[:id], generation: 1, step: 1,
+        data: store.get_context(other_root[:id])[:data], result: "ok"
+      )
+      active = create_basic_run(store, goal: "run ativo")
+
+      assert_equal 0, store.cleanup_terminal_runs!(older_than: Time.now.utc - 3600)
+
+      deleted = store.cleanup_terminal_runs!(older_than: Time.now.utc + 60)
+      assert_equal 2, deleted
+      assert_nil store.get_run(run[:id])
+      assert_nil store.get_run(other[:id])
+      assert_nil store.get_agent(root[:id])
+      assert_empty store.events(run[:id])
+      assert_equal [active[:id]], store.list_runs.map { |r| r[:id] }
     end
   end
 

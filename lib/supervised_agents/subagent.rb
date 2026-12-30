@@ -13,22 +13,24 @@ module SupervisedAgents
   # o contexto e continua exatamente de onde parou (sem refazer passos já
   # commitados).
   class Subagent < Actor
-    def initialize(run_id:, agent_id:, db_path:, on_exit:)
+    def initialize(run_id:, agent_id:, on_exit:, database: nil, migrate: true, db_path: nil)
       super(name: "subagent:#{agent_id}", on_exit: on_exit)
       @run_id = run_id
       @agent_id = agent_id
-      @db_path = db_path
+      @database = database || db_path
+      @auto_migrate = migrate
       @store = nil
     end
 
     private
 
     def init_actor(_args)
-      @store = Store.new(@db_path)
+      @store = Store.new(@database, migrate: @auto_migrate)
       @agent = @store.get_agent(@agent_id) or raise Store::Error, "subagente inexistente: #{@agent_id}"
       @run = @store.get_run(@run_id) or raise Store::Error, "run inexistente: #{@run_id}"
       @context = @store.get_context(@agent_id) or raise Store::Error, "contexto inexistente: #{@agent_id}"
 
+      stop(:normal) unless Store.running_run?(@run[:status])
       @config = @run[:config]
       @data = @context[:data]
       @data["messages"] ||= []
@@ -58,8 +60,9 @@ module SupervisedAgents
     end
 
     def advance
+      ensure_run_running!
       run = @store.get_run(@run_id)
-      if run.nil? || Store.terminal_run?(run[:status]) || Store.terminal_agent?(@agent[:status])
+      if run.nil? || !Store.running_run?(run[:status]) || Store.terminal_agent?(@agent[:status])
         stop(:normal)
       end
 
@@ -145,6 +148,7 @@ module SupervisedAgents
     end
 
     def resolve_tool(item, payload, event_type:, extra: {})
+      ensure_run_running!
       @data["messages"] << {
         "role" => "tool",
         "tool_call_id" => item["id"].to_s,
@@ -168,6 +172,7 @@ module SupervisedAgents
     end
 
     def request_llm
+      ensure_run_running!
       requested_step = @step + 1
       @store.add_event(@run_id, @agent_id, "llm_requested", {
         "role" => "subagent", "name" => @agent_name,
@@ -175,6 +180,8 @@ module SupervisedAgents
       })
 
       response = LLM.complete(@data["messages"], llm_opts)
+      # Cancelado/pausado durante a chamada em voo: descarta a resposta.
+      ensure_run_running!
       @step += 1
 
       content = response["content"].to_s
@@ -214,6 +221,7 @@ module SupervisedAgents
     end
 
     def complete_with_result(result)
+      ensure_run_running!
       @data["pending"] = []
       @agent = @store.complete_agent!(
         agent_id: @agent_id, generation: @generation, step: @step, data: @data, result: result
@@ -222,8 +230,15 @@ module SupervisedAgents
     end
 
     def fail_permanently!(error)
+      ensure_run_running!
       @store.fail_agent!(agent_id: @agent_id, generation: @generation, step: @step, data: @data, error: error)
       stop(:normal)
+    end
+
+    # Interrompe o ator (Actor::Stop) se o run deixou de estar "running".
+    def ensure_run_running!
+      run = @store.get_run(@run_id)
+      stop(:normal) unless run && Store.running_run?(run[:status])
     end
 
     def llm_opts

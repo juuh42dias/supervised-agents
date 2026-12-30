@@ -269,7 +269,7 @@ module SupervisedAgents
       end
     end
 
-    # Normaliza nomes de subagentes para algo estável no SQLite e na Registry.
+    # Normaliza nomes de subagentes para algo estável no banco e na Registry.
     # Retorna nil quando não sobra um nome válido.
     def normalize_name(raw)
       ascii = raw.to_s.strip.downcase.tr(ACCENT_FROM, ACCENT_TO)

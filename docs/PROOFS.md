@@ -225,11 +225,41 @@ Arquivo: `test/tools_capability_test.rb` (`7 runs, 133 assertions`). Cobre:
 
 Validação ao vivo com LLM real (`glm-5.3-flash` via OpenCode Go, `--capability web_search`, run `run_dfe1d801928d`): o supervisor chamou `web_search` diretamente (`capability_executed ok=true duration_ms=627.1`), recebeu resultados reais do DuckDuckGo e respondeu com 3 títulos, URLs e resumos (ex.: `laptopfriendly.com/pt/brazil/curitiba/cafes`). Em outro run sem cidade informada (`run_5d9bff0b714e`), o supervisor preferiu perguntar a cidade antes de listar lugares (5 eventos, sem chamada de ferramenta). A busca ao vivo é *best-effort*; a suíte usa stub local para não depender de rede.
 
+## Prova 8 — PostgreSQL, Rails e recursos inspirados no ajdc (0.2.0)
+
+As seções anteriores registram a execução da versão 0.1.0 (somente SQLite). Na 0.2.0, o schema passou a usar tabelas `supervised_agents_*` e foram adicionados PostgreSQL, Rails, idempotência, halt/cancel e housekeeping.
+
+Ambiente: Ruby 4.0.10, PostgreSQL 17.12 local (`postgresql:///supervised_agents_test`), Rails 8.1.4.1.
+
+```bash
+bundle exec rake test
+SUPERVISED_AGENTS_TEST_DATABASE_URL=postgresql:///supervised_agents_test bundle exec rake test
+```
+
+Resultados observados:
+
+```text
+# SQLite + Rails (primary/separate SQLite)
+76 runs, 1223 assertions, 0 failures, 0 errors, 1 skips
+
+# PostgreSQL + Rails (primary/separate SQLite/separate PostgreSQL)
+76 runs, 1137 assertions, 0 failures, 0 errors, 7 skips
+```
+
+- `test/database_test.rb` (6 testes): resolução de caminho/URL SQLite, URL PostgreSQL (host/porta/usuário/senha/sslmode/application_name, senha ausente do `to_s`), hash ActiveRecord, adapter/URL inválidos, configuração global e `Runtime.new(database:)`.
+- `test/store_test.rb` e `test/runtime_test.rb`: idempotência (`:skip`/`:reject`/`:replace`), índice único parcial entre runs não-terminais, `halt_run!`/`reopen_run!`/`cancel_run!`/`cleanup_terminal_runs!` com cascata, cancelamento cooperativo externo e retomada de run pausado sem refazer a nota já commitada.
+- `test/cli_test.rb`: `--db sqlite://`, `--idempotency-key`/`--on-conflict`, `halt`, `cancel`, `cleanup`.
+- `test/integration/os_signals_test.rb` e demais testes de runtime rodam contra PostgreSQL quando a env de teste está definida (incluindo sinais Unix reais e crash/retomada).
+- `test/rails_integration_test.rb`: em processos separados, uma app Rails mínima executa `Rails::Generators.invoke("supervised_agents:install")`, roda a migration e exercita `SupervisedAgents.runtime`, `Run`/`Agent`/`Context`/`Event` (scopes, associações, serialização), `RunJob`, `ResumeJob`, `HousekeepingJob` e `Run#halt!`/`cancel!`/`resume!` em três modos: banco primário SQLite, banco separado SQLite via `connects_to` e banco separado PostgreSQL via `connects_to`.
+- Skips no modo PostgreSQL: `test_sqlite_usa_wal_e_foreign_keys` (PRAGMA/WAL é específico do SQLite) e os 6 testes de `test/ractor_experiment_test.rb` (experimento Ractor é SQLite-only). No modo SQLite, o skip é o teste Rails + PostgreSQL separado (precisa de `SUPERVISED_AGENTS_TEST_DATABASE_URL`).
+
+Detalhes de uso, schema, decisões e limitações novos estão em [`docs/POSTGRES_AND_RAILS.md`](POSTGRES_AND_RAILS.md).
+
 ## Limitações das provas
 
 - A demo e os testes de integração usam o provedor `mock` com latência simulada; o provedor OpenAI-compatible é provado contra um stub HTTP local, não contra uma API paga real.
 - O `SIGKILL` é enviado ao processo Ruby do CLI; não há teste de queda de energia/kernel, mas o caminho de recuperação é o mesmo (WAL + `resume`).
 - Os testes de integração dependem de sinais POSIX e de `Process.spawn`; foram executados em macOS. O código usa apenas APIs POSIX suportadas em Linux (`SIGUSR1`, `SIGUSR2`, `SIGTERM`, `SIGKILL`, `SIGHUP`, `SIGINT`).
-- O tempo total da suíte pode variar conforme a máquina (a última execução levou ~21,7 s, incluindo os testes de integração com latência de 300 ms e os testes do experimento com Ractor).
+- O tempo total da suíte pode variar conforme a máquina (as execuções de 0.1.0 levaram ~21,7 s; as de 0.2.0 com Rails/PostgreSQL levaram ~32–35 s, incluindo os testes de integração com latência e o experimento com Ractor).
 - O experimento com Ractor tem provas próprias em [`docs/RACTOR_EXPERIMENT.md`](RACTOR_EXPERIMENT.md).
 - A prova com LLM real (rede + chave `OPENCODE_API_KEY_SELF_AGENT` via OpenCode Go) está em [`docs/PROOFS_REAL_LLM.md`](PROOFS_REAL_LLM.md) e não faz parte da suíte automatizada.

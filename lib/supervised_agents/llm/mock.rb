@@ -154,10 +154,10 @@ module SupervisedAgents
         case agent
         when "pesquisador"
           "Relatório do pesquisador (geração #{generation}, contexto retomado): #{preserved} " \
-            "[nota preservada em SQLite; passo 1 não foi refeito]"
+            "[nota preservada no banco; passo 1 não foi refeito]"
         when "redator"
           "Texto do redator (geração #{generation}, contexto retomado): #{preserved} " \
-            "[nota preservada em SQLite; passo 1 não foi refeito]"
+            "[nota preservada no banco; passo 1 não foi refeito]"
         else
           "Resultado de #{agent} (geração #{generation}, contexto retomado): #{preserved}"
         end

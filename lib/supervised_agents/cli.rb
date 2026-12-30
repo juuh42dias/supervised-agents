@@ -25,6 +25,9 @@ module SupervisedAgents
       case command
       when "run" then cmd_run(argv)
       when "resume" then cmd_resume(argv)
+      when "cancel" then cmd_cancel(argv)
+      when "halt" then cmd_halt(argv)
+      when "cleanup" then cmd_cleanup(argv)
       when "status" then cmd_status(argv)
       when "inspect" then cmd_inspect(argv)
       when "demo" then cmd_demo(argv)
@@ -39,7 +42,7 @@ module SupervisedAgents
         print_help(@err)
         1
       end
-    rescue OptionParser::ParseError, ArgumentError, Store::Error, Runtime::Error, LLM::Error => e
+    rescue OptionParser::ParseError, ArgumentError, Store::Error, Runtime::Error, Database::Error, LLM::Error => e
       @err.puts "erro: #{e.message}"
       1
     rescue Runtime::TimeoutError => e
@@ -63,7 +66,18 @@ module SupervisedAgents
       config = {}
       parser = OptionParser.new do |o|
         o.banner = "Uso: supervised-agents run \"OBJETIVO\" [opções]"
-        o.on("--db PATH", "Arquivo SQLite (default: ./supervised_agents.db ou $SUPERVISED_AGENTS_DB)") { |v| options[:db] = v }
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL",
+             "Arquivo SQLite ou URL PostgreSQL (default: ./supervised_agents.db ou $SUPERVISED_AGENTS_DB/$SUPERVISED_AGENTS_DATABASE_URL)") do |v|
+          options[:db] = v
+        end
+        o.on("--idempotency-key CHAVE", "--key CHAVE",
+             "Chave de idempotência: reutiliza/decide conflito com runs ativos de mesma chave") do |v|
+          options[:idempotency_key] = v
+        end
+        o.on("--on-conflict POLITICA", %w[skip reject replace],
+             "skip | reject | replace (default: skip; exige --idempotency-key)") do |v|
+          options[:on_conflict] = v.to_sym
+        end
         o.on("--provider NOME", "Provedor: mock | openai (default: mock)") { |v| config["provider"] = v }
         o.on("--model NOME", "Modelo (provedor openai; default: gpt-4o-mini)") { |v| config["model"] = v }
         o.on("--base-url URL", "Base URL OpenAI-compatible (default: $OPENAI_BASE_URL ou api.openai.com/v1)") { |v| config["base_url"] = v }
@@ -89,14 +103,18 @@ module SupervisedAgents
       goal = argv.join(" ").strip
       raise ArgumentError, "informe o objetivo do run: supervised-agents run \"seu objetivo\"" if goal.empty?
 
-      execute_new_run(goal, config, options[:db], options[:timeout], options[:json])
+      execute_new_run(
+        goal, config, options[:db], options[:timeout], options[:json],
+        idempotency_key: options[:idempotency_key], on_conflict: options[:on_conflict] || :skip
+      )
     end
 
     def cmd_demo(argv)
       options = { db: nil, latency_ms: 40, scenario: "demo", timeout: 60.0, help: false }
       parser = OptionParser.new do |o|
         o.banner = "Uso: supervised-agents demo [OBJETIVO] [opções]"
-        o.on("--db PATH", "Persiste o banco da demo neste arquivo (default: temporário e removido no fim)") { |v| options[:db] = v }
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL",
+             "Persiste o banco da demo neste arquivo/URL (default: SQLite temporário removido no fim)") { |v| options[:db] = v }
         o.on("--latency-ms N", Integer, "Latência simulada por chamada de LLM (default: 40)") { |v| options[:latency_ms] = v }
         o.on("--scenario NOME", "Cenário mock (default: demo, com falha simulada no pesquisador)") { |v| options[:scenario] = v }
         o.on("--timeout SEGUNDOS", Float, "Timeout total (default: 60)") { |v| options[:timeout] = v }
@@ -113,25 +131,29 @@ module SupervisedAgents
       ephemeral = options[:db].nil?
       temp_dir = ephemeral ? Dir.mktmpdir("supervised-agents-demo-") : nil
       db = options[:db] || File.join(temp_dir, "demo.db")
+      database = Database.resolve(db)
+      display_db = database.to_s
 
-      @out.puts "supervised-agents demo — Actor Model + GenServer-like + SQLite"
+      @out.puts "supervised-agents demo — Actor Model + GenServer-like + SQLite/PostgreSQL"
       @out.puts "Objetivo: #{goal}"
       scenario_note = %w[demo fault].include?(options[:scenario]) ? " (o subagente 'pesquisador' falha de propósito na geração 1)" : ""
       @out.puts "Cenário: mock/#{options[:scenario]}#{scenario_note}"
-      @out.puts "SQLite: #{db}"
+      @out.puts "#{database.label}: #{display_db}"
       @out.puts
 
       config = { "provider" => "mock", "scenario" => options[:scenario], "latency_ms" => options[:latency_ms] }
       code = execute_new_run(goal, config, db, options[:timeout], false)
-      @out.puts "\nBanco preservado em: #{db}" unless ephemeral
+      @out.puts "\nBanco preservado em: #{display_db}" unless ephemeral
       code
     ensure
       FileUtils.remove_entry(temp_dir) if defined?(temp_dir) && temp_dir && Dir.exist?(temp_dir)
     end
 
-    def execute_new_run(goal, config, db, timeout, json)
+    def execute_new_run(goal, config, db, timeout, json, idempotency_key: nil, on_conflict: :skip)
       with_runtime(db) do |runtime|
-        run_id = runtime.start_run(goal, config: config)
+        run_id = runtime.start_run(
+          goal, config: config, idempotency_key: idempotency_key, on_conflict: on_conflict
+        )
         @out.puts "run_id=#{run_id}" unless json
         @out.flush
         runtime.await(run_id, timeout: timeout)
@@ -152,7 +174,7 @@ module SupervisedAgents
       options = { db: default_db, timeout: 120.0, json: false, help: false }
       parser = OptionParser.new do |o|
         o.banner = "Uso: supervised-agents resume [RUN_ID] [opções]"
-        o.on("--db PATH", "Arquivo SQLite") { |v| options[:db] = v }
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL", "Arquivo SQLite ou URL PostgreSQL") { |v| options[:db] = v }
         o.on("--timeout SEGUNDOS", Float, "Timeout total aguardando os runs (default: 120)") { |v| options[:timeout] = v }
         o.on("--json", "Imprime os snapshots finais em JSON") { options[:json] = true }
         o.on("-h", "--help", "Mostra esta ajuda") { options[:help] = true }
@@ -205,6 +227,101 @@ module SupervisedAgents
     end
 
     # ------------------------------------------------------------------
+    # cancel / halt / cleanup
+    # ------------------------------------------------------------------
+
+    def cmd_cancel(argv)
+      options = { db: default_db, reason: nil, json: false, help: false }
+      parser = OptionParser.new do |o|
+        o.banner = "Uso: supervised-agents cancel RUN_ID [opções]"
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL", "Arquivo SQLite ou URL PostgreSQL") { |v| options[:db] = v }
+        o.on("--reason MOTIVO", "Motivo gravado no evento run_cancelled") { |v| options[:reason] = v }
+        o.on("--json", "Saída em JSON") { options[:json] = true }
+        o.on("-h", "--help", "Mostra esta ajuda") { options[:help] = true }
+      end
+      parser.parse!(argv)
+      if options[:help]
+        @out.puts parser
+        return 0
+      end
+
+      run_id = argv.shift
+      raise ArgumentError, "informe o RUN_ID: supervised-agents cancel RUN_ID" if run_id.nil? || run_id.empty?
+
+      ensure_db_exists!(options[:db])
+      run = Store.open(options[:db], migrate: false) do |store|
+        store.cancel_run!(run_id, reason: options[:reason])
+      end
+      if options[:json]
+        @out.puts JSON.pretty_generate(run)
+      else
+        @out.puts "Run #{run[:id]} cancelado (status=#{run[:status]})."
+      end
+      0
+    end
+
+    def cmd_halt(argv)
+      options = { db: default_db, reason: nil, json: false, help: false }
+      parser = OptionParser.new do |o|
+        o.banner = "Uso: supervised-agents halt RUN_ID [opções]"
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL", "Arquivo SQLite ou URL PostgreSQL") { |v| options[:db] = v }
+        o.on("--reason MOTIVO", "Motivo gravado no evento run_halted") { |v| options[:reason] = v }
+        o.on("--json", "Saída em JSON") { options[:json] = true }
+        o.on("-h", "--help", "Mostra esta ajuda") { options[:help] = true }
+      end
+      parser.parse!(argv)
+      if options[:help]
+        @out.puts parser
+        return 0
+      end
+
+      run_id = argv.shift
+      raise ArgumentError, "informe o RUN_ID: supervised-agents halt RUN_ID" if run_id.nil? || run_id.empty?
+
+      ensure_db_exists!(options[:db])
+      run = Store.open(options[:db], migrate: false) do |store|
+        store.halt_run!(run_id, reason: options[:reason])
+      end
+      if options[:json]
+        @out.puts JSON.pretty_generate(run)
+      else
+        @out.puts "Run #{run[:id]} pausado (status=#{run[:status]}). Para retomar: supervised-agents resume #{run[:id]}"
+      end
+      0
+    end
+
+    def cmd_cleanup(argv)
+      options = { db: default_db, days: 14.0, json: false, help: false }
+      parser = OptionParser.new do |o|
+        o.banner = "Uso: supervised-agents cleanup [opções]"
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL", "Arquivo SQLite ou URL PostgreSQL") { |v| options[:db] = v }
+        o.on("--older-than-days N", Float, "Remove runs terminais concluídos há mais de N dias (default: 14)") do |v|
+          options[:days] = v
+        end
+        o.on("--json", "Saída em JSON") { options[:json] = true }
+        o.on("-h", "--help", "Mostra esta ajuda") { options[:help] = true }
+      end
+      parser.parse!(argv)
+      if options[:help]
+        @out.puts parser
+        return 0
+      end
+
+      raise ArgumentError, "older-than-days deve ser >= 0" if options[:days].negative?
+
+      ensure_db_exists!(options[:db])
+      deleted = Store.open(options[:db], migrate: false) do |store|
+        store.cleanup_terminal_runs!(older_than: options[:days] * 86_400)
+      end
+      if options[:json]
+        @out.puts JSON.pretty_generate({ "deleted" => deleted, "older_than_days" => options[:days] })
+      else
+        @out.puts "Runs terminais removidos: #{deleted}"
+      end
+      0
+    end
+
+    # ------------------------------------------------------------------
     # status / inspect
     # ------------------------------------------------------------------
 
@@ -212,7 +329,7 @@ module SupervisedAgents
       options = { db: default_db, json: false, help: false }
       parser = OptionParser.new do |o|
         o.banner = "Uso: supervised-agents status [RUN_ID] [opções]"
-        o.on("--db PATH", "Arquivo SQLite") { |v| options[:db] = v }
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL", "Arquivo SQLite ou URL PostgreSQL") { |v| options[:db] = v }
         o.on("--json", "Saída em JSON") { options[:json] = true }
         o.on("-h", "--help", "Mostra esta ajuda") { options[:help] = true }
       end
@@ -256,7 +373,7 @@ module SupervisedAgents
       options = { db: default_db, json: false, help: false }
       parser = OptionParser.new do |o|
         o.banner = "Uso: supervised-agents inspect RUN_ID [opções]"
-        o.on("--db PATH", "Arquivo SQLite") { |v| options[:db] = v }
+        o.on("--db PATH_OU_URL", "--database PATH_OU_URL", "Arquivo SQLite ou URL PostgreSQL") { |v| options[:db] = v }
         o.on("--json", "Saída em JSON (snapshot completo, incluindo contextos e eventos)") { options[:json] = true }
         o.on("-h", "--help", "Mostra esta ajuda") { options[:help] = true }
       end
@@ -288,7 +405,7 @@ module SupervisedAgents
     # ------------------------------------------------------------------
 
     def with_runtime(db)
-      runtime = Runtime.new(db_path: db)
+      runtime = Runtime.new(database: db)
       dispatcher = nil
       begin
         dispatcher = Signals.install!(runtime, err: @err) if @install_signals
@@ -326,7 +443,7 @@ module SupervisedAgents
         })
       else
         @out.puts
-        @out.puts "Execução interrompida por #{signal}. O progresso já commitado está no SQLite."
+        @out.puts "Execução interrompida por #{signal}. O progresso já commitado está no banco de dados."
         pending = precomputed.select { |_id, run| run[:status] == "interrupted" }.keys
         pending = run_ids if pending.empty?
         pending.each do |id|
@@ -339,7 +456,8 @@ module SupervisedAgents
     def print_outcome(snapshot)
       run = snapshot[:run]
       @out.puts
-      if run[:status] == "completed"
+      case run[:status]
+      when "completed"
         @out.puts "Resultado final:"
         @out.puts run[:result].to_s
         @out.puts
@@ -353,6 +471,10 @@ module SupervisedAgents
                       "reinícios=#{agent[:restart_count]}"
           end
         end
+      when "cancelled"
+        @out.puts "Execução cancelada."
+      when "halted"
+        @out.puts "Execução pausada (halted). Para retomar: supervised-agents resume #{run[:id]}"
       else
         @out.puts "Execução falhou (#{run[:status]}): #{run[:error]}"
       end
@@ -409,33 +531,51 @@ module SupervisedAgents
     end
 
     def default_db
-      File.expand_path(ENV["SUPERVISED_AGENTS_DB"] || "supervised_agents.db")
+      raw = ENV["SUPERVISED_AGENTS_DATABASE_URL"] || ENV["SUPERVISED_AGENTS_DB"] || "supervised_agents.db"
+      if raw.match?(%r{\A(?:postgres(?:ql)?|sqlite3?):}i)
+        raw
+      else
+        File.expand_path(raw)
+      end
     end
 
     def ensure_db_exists!(db)
-      path = File.expand_path(db.to_s)
-      raise Store::Error, "banco SQLite não encontrado: #{path}" unless File.exist?(path)
+      database = Database.resolve(db)
+      return unless database.sqlite?
+      raise Store::Error, "banco SQLite não encontrado: #{database.path}" unless File.exist?(database.path)
+    rescue Database::Error => e
+      raise Store::Error, e.message
     end
 
     def print_help(io = @out)
       io.puts <<~HELP
-        supervised-agents #{VERSION} — projeto de estudos/PoC: orquestrador agentico supervisionado (Actor Model + SQLite)
+        supervised-agents #{VERSION} — projeto de estudos/PoC: orquestrador agentico supervisionado (Actor Model + SQLite/PostgreSQL)
 
         Uso:
           supervised-agents demo [OBJETIVO]        Executa a demo com falha simulada e retomada
           supervised-agents run "OBJETIVO"         Cria e executa um run (mock ou openai)
-          supervised-agents resume [RUN_ID]        Retoma runs ativos/interrompidos do SQLite
+          supervised-agents resume [RUN_ID]        Retoma runs ativos/interrompidos/pausados
+          supervised-agents cancel RUN_ID          Cancela um run (terminal, cooperativo)
+          supervised-agents halt RUN_ID            Pausa um run (retomável com resume)
+          supervised-agents cleanup                Remove runs terminais antigos
           supervised-agents status [RUN_ID]        Lista runs ou mostra o status de um run
           supervised-agents inspect RUN_ID         Mostra agentes, status e linha do tempo
           supervised-agents version                Mostra a versão
           supervised-agents help                   Mostra esta ajuda
 
-        Opções comuns: --db PATH, --json. Use `<comando> --help` para opções específicas.
+        Banco de dados (--db PATH_OU_URL):
+          SQLite:     ./supervised_agents.db, /caminho/state.db, sqlite:///caminho/state.db
+          PostgreSQL: postgres://usuario:senha@host:5432/banco (exige a gem pg)
+          Também aceita $SUPERVISED_AGENTS_DB ou $SUPERVISED_AGENTS_DATABASE_URL.
+
+        Opções comuns: --db PATH_OU_URL, --json. Use `<comando> --help` para opções específicas.
 
         Exemplos:
           supervised-agents demo
           supervised-agents run "Criar plano de testes" --scenario fast --latency-ms 0
           supervised-agents run "Pesquisar tema" --provider openai --model gpt-4o-mini
+          supervised-agents run "Planejar" --key plano-2026-12 --on-conflict skip
+          supervised-agents run "Planejar" --db postgres://localhost/supervised_agents
           supervised-agents resume --db ./supervised_agents.db
           supervised-agents inspect run_abc123 --json
 
